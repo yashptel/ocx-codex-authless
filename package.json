@@ -7,7 +7,8 @@
     "ocx-codex-authless": "./ocx-codex-authless.cjs",
     "ocx-port-threads": "./ocx-port-threads.cjs",
     "ocx-claude-sandbox-off": "./ocx-claude-sandbox-off.cjs",
-    "ocx-setup": "./ocx-setup.cjs"
+    "ocx-setup": "./ocx-setup.cjs",
+    "epsilon-claude-desktop": "./epsilon-claude-desktop.cjs"
   },
   "scripts": {
     "test": "node --test"
@@ -21,6 +22,7 @@
     "ocx-port-threads.cjs",
     "ocx-claude-sandbox-off.cjs",
     "ocx-setup.cjs",
+    "epsilon-claude-desktop.cjs",
     "README.md",
     "LICENSE"
   ],
