@@ -30,7 +30,9 @@ aliases and translates the aliases back to the real model before forwarding.
 The API key comes from EPSILON_API_KEY, then ~/.epsilon-cli/credentials.json,
 then a hidden prompt on the terminal.
 
-  --base-url <url>  Gateway URL. Default: ${DEFAULT_BASE_URL}
+  --base-url <url>  Gateway URL (http or https), e.g. your own relay. Also EPSILON_BASE_URL.
+                    Without either, a terminal prompt offers the default or a custom URL.
+                    Default: ${DEFAULT_BASE_URL}
   --port <port>     Relay port on 127.0.0.1. Default: ${DEFAULT_RELAY_PORT}
   --no-service      Write the relay files but do not install the macOS launchd agent.
   --revert          Remove the epsilon profile and the relay, and restore the previous profile.`;
@@ -47,9 +49,23 @@ function environmentValue(environment, key) {
   return trimmed || null;
 }
 
+function normalizeBaseUrl(value) {
+  const trimmed = String(value).trim().replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Gateway URL is not a valid URL: ${trimmed}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Gateway URL must start with http:// or https://: ${trimmed}`);
+  }
+  return trimmed;
+}
+
 function parseArgs(argv) {
   const options = {
-    baseUrl: DEFAULT_BASE_URL,
+    baseUrl: null,
     port: DEFAULT_RELAY_PORT,
     noService: false,
     revert: false,
@@ -76,7 +92,7 @@ function parseArgs(argv) {
     if (inlineValue === undefined) index += 1;
 
     if (flag === "--base-url") {
-      options.baseUrl = value.trim().replace(/\/+$/, "");
+      options.baseUrl = normalizeBaseUrl(value);
     } else {
       options.port = Number(value);
       if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
@@ -143,7 +159,8 @@ function readStoredKey(home) {
   }
 }
 
-function promptForKey() {
+// stdin is the piped script, so prompts read from the controlling terminal.
+function promptLine(question, { hidden = false } = {}) {
   if (process.platform === "win32") return null;
 
   let terminal;
@@ -157,20 +174,47 @@ function promptForKey() {
     spawnSync("stty", [mode], { stdio: [terminal, "ignore", "ignore"] });
 
   try {
-    fs.writeSync(terminal, "Epsilon API key (ep_...): ");
-    setEcho("-echo");
+    fs.writeSync(terminal, question);
+    if (hidden) setEcho("-echo");
 
+    const bytes = [];
     const byte = Buffer.alloc(1);
-    let typed = "";
     while (fs.readSync(terminal, byte, 0, 1, null) === 1 && byte[0] !== 0x0a) {
-      typed += byte.toString("utf8");
+      bytes.push(byte[0]);
     }
-    return typed.trim() || null;
+    return Buffer.from(bytes).toString("utf8").trim() || null;
   } finally {
-    setEcho("echo");
-    fs.writeSync(terminal, "\n");
+    if (hidden) {
+      setEcho("echo");
+      fs.writeSync(terminal, "\n");
+    }
     fs.closeSync(terminal);
   }
+}
+
+function promptForKey() {
+  return promptLine("Epsilon API key (ep_...): ", { hidden: true });
+}
+
+// Order: --base-url, EPSILON_BASE_URL, terminal prompt, then the default.
+function resolveBaseUrl(options, env, prompt = promptLine) {
+  if (options.baseUrl) return options.baseUrl;
+
+  const fromEnv = environmentValue(env, "EPSILON_BASE_URL");
+  if (fromEnv) return normalizeBaseUrl(fromEnv);
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const answer = prompt(
+      `Gateway URL (press Enter for the default ${DEFAULT_BASE_URL}): `,
+    );
+    if (!answer) return DEFAULT_BASE_URL;
+    try {
+      return normalizeBaseUrl(answer);
+    } catch (error) {
+      process.stderr.write(`${error.message}\n`);
+    }
+  }
+  throw new Error("No valid gateway URL entered.");
 }
 
 function findApiKey(env, home) {
@@ -568,6 +612,7 @@ async function run(
     return { mode: "revert", configLibraryDir, ...reverted };
   }
 
+  options.baseUrl = resolveBaseUrl(options, environment);
   const key = findApiKey(environment, home);
   const { authScheme, ids } = await fetchModelIds(options.baseUrl, key);
   const { models, routes } = buildModels(ids);
@@ -635,7 +680,7 @@ function printSummary(result) {
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
-module.exports = { buildModels, resolveConfigLibraryDir, run };
+module.exports = { buildModels, normalizeBaseUrl, resolveBaseUrl, resolveConfigLibraryDir, run };
 
 if (require.main === module || !process.argv[1] || process.argv[1] === "-") {
   run(process.env, process.argv.slice(2))
