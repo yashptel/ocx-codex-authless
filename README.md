@@ -198,27 +198,41 @@ After it runs, fully quit and reopen Claude Desktop and start a new Code session
 
 `epsilon-claude-desktop.cjs` adds an `epsilon` profile to Claude Desktop's third-party inference configuration and applies it, so Chat, Cowork, and Code sessions run through `https://dashboard.epsiloncode.eu/proxycv`. Other profiles in `configLibrary` stay in place.
 
-The API key comes from `EPSILON_API_KEY`, then `~/.epsilon-cli/credentials.json`, then a hidden prompt on the terminal. The script checks the key against `/v1/models` first, using `Authorization: Bearer` and then `x-api-key`, records the scheme the gateway accepts, and writes the returned models into the profile. If the gateway rejects the key, nothing changes.
+The API key comes from `EPSILON_API_KEY`, then `~/.epsilon-cli/credentials.json`, then a hidden prompt on the terminal. The script checks the key against `/v1/models` first, using `Authorization: Bearer` and then `x-api-key`, records the scheme the gateway accepts, and builds the profile's model list from the response. If the gateway rejects the key, nothing changes.
+
+Claude Desktop removes every model name that does not reference a Claude model, and it sends the listed name to the gateway unchanged. For other models, such as `gpt-6-astra`, the script lists a Claude-style alias (`claude-opus-4-8-<hash>`) with the real ID as its label. It then starts a relay on `127.0.0.1` that translates each alias back to the real model ID, swaps in the real API key, and forwards the request to the gateway. The profile holds only a random local token for the relay. On macOS the relay runs as the launchd agent `com.epsilon.claude-desktop-relay`, which starts at login and restarts if it exits. If every model already has a Claude name, the script skips the relay and points the profile at the gateway directly.
+
+The key is stored in `~/.epsilon-claude-desktop/relay.json` (mode 600) when the relay is used. Without a relay it is stored in the profile file.
 
 ### macOS and Linux
 
+This repository is private, so fetch the script through `gh`:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node
-curl -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node - --revert
+gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node
+gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node - --revert
 ```
+
+On Linux the script writes the relay files but does not install a service. Start the relay with `node ~/.epsilon-claude-desktop/relay.cjs` before using Claude Desktop.
 
 ### Windows PowerShell
 
-Set `EPSILON_API_KEY` first, because the hidden prompt needs a Unix terminal. Use `curl.exe` because `curl` may be a PowerShell alias:
+Set `EPSILON_API_KEY` first, because the hidden prompt needs a Unix terminal. The relay is not installed as a service. Start it with `node %USERPROFILE%\.epsilon-claude-desktop\relay.cjs`.
 
 ```powershell
-curl.exe -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node
-curl.exe -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node - --revert
+gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node
 ```
 
-After it runs, fully quit Claude Desktop and reopen it. The script backs up `_meta.json` and any profile it replaces next to them as `*.bak-epsilon-<timestamp>`. `--revert` restores the newest `_meta.json` backup and deletes the `epsilon` profile. `--base-url <url>` points the profile at a different gateway, for example `https://dashboard.epsiloncode.pl/proxycv`.
+### Options
 
-The profile file holds the key. A managed Claude Desktop policy takes precedence over the local profile, so this script has no effect while one exists. Custom locations are supported with `EPSILON_CLAUDE_DESKTOP_CONFIG_DIR` or `CLAUDE_USER_DATA_DIR`.
+| Option | Effect |
+| --- | --- |
+| `--base-url <url>` | Use a different gateway, for example `https://dashboard.epsiloncode.pl/proxycv`. |
+| `--port <port>` | Relay port on `127.0.0.1`. Default `18741`. |
+| `--no-service` | Write the relay files without installing the macOS launchd agent. |
+| `--revert` | Remove the `epsilon` profile and the relay, and restore the previous profile. |
+
+After it runs, fully quit Claude Desktop and reopen it. The script backs up `_meta.json` and any profile it replaces next to them as `*.bak-epsilon-<timestamp>`. `--revert` restores the newest `_meta.json` backup. A managed Claude Desktop policy takes precedence over the local profile, so this script has no effect while one exists. Custom locations are supported with `EPSILON_CLAUDE_DESKTOP_CONFIG_DIR`, `CLAUDE_USER_DATA_DIR`, and `EPSILON_CLAUDE_DESKTOP_HOME` for the relay files.
 
 ## Remote-pipe warning
 

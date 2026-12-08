@@ -7,23 +7,32 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const DEFAULT_BASE_URL = "https://dashboard.epsiloncode.eu/proxycv";
+const DEFAULT_RELAY_PORT = 18741;
 const PROFILE_NAME = "epsilon";
 const BACKUP_MARKER = "bak-epsilon";
 const ONE_MILLION_SUFFIX = "[1m]";
 const AUTH_SCHEMES = ["bearer", "x-api-key"];
 const MODEL_FAMILIES = ["opus", "sonnet", "haiku"];
 const ANTHROPIC_MODEL_ID = /(^|\/)claude-/;
+const ALIAS_PREFIX = "claude-opus-4-8-";
+const SERVICE_LABEL = "com.epsilon.claude-desktop-relay";
 
-const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--revert]
+const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--port <port>] [--no-service] [--revert]
 
 Point Claude Desktop at the Epsilon gateway by adding an "epsilon" profile to its
 third-party inference configuration and applying it.
+
+Claude Desktop only lists models with Claude names. When the gateway offers other
+models, the script starts a small relay on 127.0.0.1 that gives them Claude-style
+aliases and translates the aliases back to the real model before forwarding.
 
 The API key comes from EPSILON_API_KEY, then ~/.epsilon-cli/credentials.json,
 then a hidden prompt on the terminal.
 
   --base-url <url>  Gateway URL. Default: ${DEFAULT_BASE_URL}
-  --revert          Remove the epsilon profile and restore the previous profile.`;
+  --port <port>     Relay port on 127.0.0.1. Default: ${DEFAULT_RELAY_PORT}
+  --no-service      Write the relay files but do not install the macOS launchd agent.
+  --revert          Remove the epsilon profile and the relay, and restore the previous profile.`;
 
 function timestamp() {
   return new Date().toISOString().replace(/[.:]/g, "-");
@@ -38,7 +47,12 @@ function environmentValue(environment, key) {
 }
 
 function parseArgs(argv) {
-  const options = { baseUrl: DEFAULT_BASE_URL, revert: false };
+  const options = {
+    baseUrl: DEFAULT_BASE_URL,
+    port: DEFAULT_RELAY_PORT,
+    noService: false,
+    revert: false,
+  };
 
   for (let index = 0; index < argv.length; index += 1) {
     const [flag, inlineValue] = argv[index].split(/=(.*)/s, 2);
@@ -48,14 +62,26 @@ function parseArgs(argv) {
       options.revert = true;
       continue;
     }
-    if (flag !== "--base-url") {
+    if (flag === "--no-service") {
+      options.noService = true;
+      continue;
+    }
+    if (flag !== "--base-url" && flag !== "--port") {
       throw new Error(`Unknown argument: ${argv[index]}\n\n${USAGE}`);
     }
 
     const value = inlineValue ?? argv[index + 1];
-    if (!value) throw new Error(`--base-url needs a value\n\n${USAGE}`);
+    if (!value) throw new Error(`${flag} needs a value\n\n${USAGE}`);
     if (inlineValue === undefined) index += 1;
-    options.baseUrl = value.trim().replace(/\/+$/, "");
+
+    if (flag === "--base-url") {
+      options.baseUrl = value.trim().replace(/\/+$/, "");
+    } else {
+      options.port = Number(value);
+      if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
+        throw new Error(`--port must be a number from 1 to 65535\n\n${USAGE}`);
+      }
+    }
   }
 
   return options;
@@ -197,6 +223,9 @@ async function fetchModelIds(baseUrl, key) {
   throw new Error(keyRejected ? "The gateway rejected the API key." : "Could not read the model list.");
 }
 
+// Claude Desktop removes model names that do not reference a Claude model, and it
+// sends the listed name to the gateway unchanged. Other models therefore get a
+// Claude-style alias, and "routes" maps each listed name back to the gateway's ID.
 function buildModels(ids) {
   const oneMillionBases = new Set(
     ids
@@ -204,17 +233,24 @@ function buildModels(ids) {
       .map((id) => id.slice(0, -ONE_MILLION_SUFFIX.length)),
   );
   const familiesWithDefault = new Set();
+  const routes = {};
 
-  return ids
+  const models = ids
     .filter((id) => !id.endsWith(ONE_MILLION_SUFFIX))
     .map((id) => {
-      const name = id.startsWith("claude-") ? id.replace(/(\d)\.(\d)/g, "$1-$2") : id;
+      const isClaude = ANTHROPIC_MODEL_ID.test(id);
+      const name = isClaude
+        ? id.replace(/(\d)\.(\d)/g, "$1-$2")
+        : aliasFor(id);
       const model = { name };
+
+      if (!isClaude) model.labelOverride = id;
+      if (name !== id) routes[name] = id;
 
       const family = MODEL_FAMILIES.find((candidate) => name.includes(candidate));
       if (family) {
         model.anthropicFamilyTier = family;
-        if (!familiesWithDefault.has(family)) {
+        if (isClaude && !familiesWithDefault.has(family)) {
           familiesWithDefault.add(family);
           model.isFamilyDefault = true;
         }
@@ -226,6 +262,190 @@ function buildModels(ids) {
 
       return model;
     });
+
+  return { models, routes };
+}
+
+function aliasFor(id) {
+  const [, base, variant = ""] = /^(.*?)(\[[^\]]+\])?$/.exec(id);
+  const digest = crypto.createHash("sha1").update(base).digest("hex").slice(0, 6);
+  return `${ALIAS_PREFIX}${digest}${variant}`;
+}
+
+// Runs as the relay process. It is serialized with Function.prototype.toString into
+// relay.cjs, so it must not use anything defined outside this function.
+function runRelay(config) {
+  const http = require("node:http");
+  const https = require("node:https");
+
+  const upstream = new URL(config.upstream);
+  const upstreamClient = upstream.protocol === "https:" ? https : http;
+  const upstreamPath = upstream.pathname.replace(/\/+$/, "");
+
+  function isAuthorized(headers) {
+    const bearer = (headers.authorization ?? "").replace(/^Bearer /i, "");
+    return bearer === config.localToken || headers["x-api-key"] === config.localToken;
+  }
+
+  function resolveModel(model) {
+    if (config.routes[model]) return config.routes[model];
+
+    const oneMillion = "[1m]";
+    const base = model.endsWith(oneMillion) ? model.slice(0, -oneMillion.length) : null;
+    return base !== null && config.routes[base] ? `${config.routes[base]}${oneMillion}` : model;
+  }
+
+  function rewriteBody(request, body) {
+    if (body.length === 0 || !/json/.test(request.headers["content-type"] ?? "")) return body;
+
+    try {
+      const parsed = JSON.parse(body);
+      if (typeof parsed.model !== "string") return body;
+      parsed.model = resolveModel(parsed.model);
+      return Buffer.from(JSON.stringify(parsed));
+    } catch {
+      return body;
+    }
+  }
+
+  function forward(request, response, requestBody) {
+    const body = rewriteBody(request, requestBody);
+    const headers = { ...request.headers, host: upstream.host, "content-length": body.length };
+    for (const name of ["authorization", "x-api-key", "transfer-encoding", "connection"]) {
+      delete headers[name];
+    }
+    if (config.authScheme === "bearer") headers.authorization = `Bearer ${config.apiKey}`;
+    else headers["x-api-key"] = config.apiKey;
+
+    const proxied = upstreamClient.request(
+      {
+        hostname: upstream.hostname,
+        port: upstream.port || undefined,
+        method: request.method,
+        path: upstreamPath + request.url,
+        headers,
+      },
+      (upstreamResponse) => {
+        response.writeHead(upstreamResponse.statusCode, upstreamResponse.headers);
+        upstreamResponse.pipe(response);
+      },
+    );
+    proxied.on("error", (error) => {
+      process.stderr.write(`Upstream error: ${error.message}\n`);
+      if (response.headersSent) response.destroy();
+      else response.writeHead(502, { "content-type": "application/json" }).end("{}");
+    });
+    response.on("close", () => proxied.destroy());
+    proxied.end(body);
+  }
+
+  const server = http.createServer((request, response) => {
+    if (request.url === "/relay-health") {
+      response.writeHead(200).end("ok");
+      return;
+    }
+    if (!isAuthorized(request.headers)) {
+      response.writeHead(401, { "content-type": "application/json" }).end("{}");
+      return;
+    }
+
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => forward(request, response, Buffer.concat(chunks)));
+  });
+  server.listen(config.port, "127.0.0.1");
+}
+
+function relayPaths(env, home) {
+  const relayDir = path.resolve(
+    environmentValue(env, "EPSILON_CLAUDE_DESKTOP_HOME") ??
+      path.join(home, ".epsilon-claude-desktop"),
+  );
+  return {
+    relayDir,
+    configFile: path.join(relayDir, "relay.json"),
+    scriptFile: path.join(relayDir, "relay.cjs"),
+    logFile: path.join(relayDir, "relay.log"),
+    plistFile: path.join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`),
+  };
+}
+
+function escapeXml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function servicePlist(paths) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${SERVICE_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXml(process.execPath)}</string>
+    <string>${escapeXml(paths.scriptFile)}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>${escapeXml(paths.logFile)}</string>
+</dict>
+</plist>
+`;
+}
+
+function launchctl(...args) {
+  return spawnSync("launchctl", args, { encoding: "utf8" });
+}
+
+function stopService(paths) {
+  if (!fs.existsSync(paths.plistFile)) return;
+
+  launchctl("bootout", `gui/${process.getuid()}/${SERVICE_LABEL}`);
+  fs.rmSync(paths.plistFile);
+}
+
+async function waitForRelay(port) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/relay-health`);
+      if (response.ok) return;
+    } catch {
+      // The relay is still starting.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`The relay did not start on 127.0.0.1:${port}. Check relay.log in the relay folder.`);
+}
+
+async function installRelay({ paths, baseUrl, key, authScheme, routes, port, useService, platform }) {
+  const localToken = crypto.randomBytes(24).toString("hex");
+  const config = { port, upstream: baseUrl, authScheme, apiKey: key, localToken, routes };
+
+  fs.mkdirSync(paths.relayDir, { recursive: true, mode: 0o700 });
+  replaceFile(paths.configFile, JSON.stringify(config, null, 2), platform);
+  replaceFile(
+    paths.scriptFile,
+    `const config = require("./relay.json");\n(${runRelay.toString()})(config);\n`,
+    platform,
+  );
+
+  if (useService) {
+    stopService(paths);
+    fs.mkdirSync(path.dirname(paths.plistFile), { recursive: true });
+    fs.writeFileSync(paths.plistFile, servicePlist(paths));
+    const started = launchctl("bootstrap", `gui/${process.getuid()}`, paths.plistFile);
+    if (started.status !== 0) {
+      throw new Error(`launchctl could not start the relay: ${started.stderr.trim()}`);
+    }
+    await waitForRelay(port);
+  }
+
+  return { localToken, relayUrl: `http://127.0.0.1:${port}` };
+}
+
+function removeRelay(paths, platform) {
+  if (platform === "darwin") stopService(paths);
+  fs.rmSync(paths.relayDir, { recursive: true, force: true });
 }
 
 function readJson(file) {
@@ -334,35 +554,45 @@ async function run(
   if (options.help) return { help: true };
 
   const configLibraryDir = resolveConfigLibraryDir({ env: environment, platform, home });
+  const relayFiles = relayPaths(environment, home);
 
   if (options.revert) {
-    return { mode: "revert", configLibraryDir, ...revertProfile({ configLibraryDir, platform }) };
+    const reverted = revertProfile({ configLibraryDir, platform });
+    removeRelay(relayFiles, platform);
+    return { mode: "revert", configLibraryDir, ...reverted };
   }
 
   const key = findApiKey(environment, home);
   const { authScheme, ids } = await fetchModelIds(options.baseUrl, key);
-  const supportedIds = ids.filter((id) => ANTHROPIC_MODEL_ID.test(id));
-  const skippedIds = ids.filter((id) => !ANTHROPIC_MODEL_ID.test(id));
-  if (supportedIds.length === 0) {
-    throw new Error("The gateway lists no Claude models, which Claude Desktop requires.");
+  const { models, routes } = buildModels(ids);
+  const useRelay = Object.keys(routes).length > 0;
+  const useService = platform === "darwin" && !options.noService;
+  let profileAccess = { baseUrl: options.baseUrl, key, authScheme };
+  if (useRelay) {
+    const relay = await installRelay({
+      paths: relayFiles,
+      baseUrl: options.baseUrl,
+      key,
+      authScheme,
+      routes,
+      port: options.port,
+      useService,
+      platform,
+    });
+    profileAccess = { baseUrl: relay.relayUrl, key: relay.localToken, authScheme: "bearer" };
+  } else {
+    removeRelay(relayFiles, platform);
   }
-  const models = buildModels(supportedIds);
-  const applied = applyProfile({
-    configLibraryDir,
-    baseUrl: options.baseUrl,
-    key,
-    authScheme,
-    models,
-    platform,
-  });
+
+  const applied = applyProfile({ configLibraryDir, models, platform, ...profileAccess });
 
   return {
     mode: "apply",
     configLibraryDir,
-    baseUrl: options.baseUrl,
-    authScheme,
+    gatewayUrl: profileAccess.baseUrl,
+    authScheme: profileAccess.authScheme,
     modelCount: models.length,
-    skippedIds,
+    relay: useRelay ? { ...relayFiles, useService, routeCount: Object.keys(routes).length } : null,
     ...applied,
   };
 }
@@ -382,11 +612,14 @@ function printSummary(result) {
   } else {
     lines.push("Claude Desktop now uses the Epsilon gateway.", "");
     lines.push(`Profile: ${result.profileFile}`);
-    lines.push(`Gateway: ${result.baseUrl} (${result.authScheme})`);
+    lines.push(`Gateway: ${result.gatewayUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount}`);
-    if (result.skippedIds.length > 0) {
+    if (result.relay) {
+      lines.push(`Relay: ${result.relay.routeCount} model names translated, files in ${result.relay.relayDir}`);
       lines.push(
-        `Skipped (Claude Desktop only lists Claude model names): ${result.skippedIds.join(", ")}`,
+        result.relay.useService
+          ? `The relay runs as the launchd agent ${SERVICE_LABEL}.`
+          : `Start the relay before using Claude Desktop: node ${result.relay.scriptFile}`,
       );
     }
     for (const backup of result.backups) lines.push(`Backup: ${backup}`);
