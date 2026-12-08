@@ -3,7 +3,6 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -15,53 +14,37 @@ const require = createRequire(import.meta.url);
 const { buildModels, resolveConfigLibraryDir } = require(scriptPath);
 
 const API_KEY = "ep_test_secret";
+const EPSILON_URL = "https://dashboard.epsiloncode.eu/proxycv";
 
-async function startGateway({ acceptedHeader = "authorization", modelIds }) {
+// Loaded into the installer process: any network attempt is recorded and fails.
+const NO_NETWORK = `
+const fs = require("node:fs");
+const net = require("node:net");
+const log = process.env.NETWORK_LOG;
+const block = (what) => { fs.appendFileSync(log, what + "\\n"); throw new Error("network blocked: " + what); };
+globalThis.fetch = async (url) => block("fetch " + url);
+net.Socket.prototype.connect = function () { block("socket connect"); };
+`;
+
+async function startRelay({ models, acceptedHeader = "x-api-key", status = 200 }) {
   const requests = [];
   const server = http.createServer((request, response) => {
-    const chunks = [];
-    request.on("data", (chunk) => chunks.push(chunk));
-    request.on("end", () => {
-      requests.push({
-        method: request.method,
-        url: request.url,
-        headers: request.headers,
-        body: Buffer.concat(chunks).toString("utf8"),
-      });
-      const accepted =
-        acceptedHeader === "authorization"
-          ? request.headers.authorization === `Bearer ${API_KEY}`
-          : request.headers["x-api-key"] === API_KEY;
-
-      if (!accepted) {
-        response.writeHead(401).end("{}");
-      } else if (request.url.split("?")[0] === "/proxycv/v1/models") {
-        response.writeHead(200, { "content-type": "application/json" });
-        response.end(JSON.stringify({ data: modelIds.map((id) => ({ id })) }));
-      } else if (request.url.split("?")[0] === "/proxycv/v1/messages") {
-        response.writeHead(200, { "content-type": "text/event-stream" });
-        response.write("event: one\n");
-        response.end("event: two\n");
-      } else {
-        response.writeHead(404).end("{}");
-      }
-    });
+    requests.push({ method: request.method, url: request.url, headers: request.headers });
+    const accepted =
+      acceptedHeader === "authorization"
+        ? request.headers.authorization === `Bearer ${API_KEY}`
+        : request.headers["x-api-key"] === API_KEY;
+    if (!accepted) return response.writeHead(401).end("{}");
+    if (request.url.split("?")[0] !== "/relay/relay/models") return response.writeHead(404).end("{}");
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(JSON.stringify({ models }));
   });
-
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     requests,
-    baseUrl: `http://127.0.0.1:${server.address().port}/proxycv`,
+    baseUrl: `http://127.0.0.1:${server.address().port}/relay`,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
-}
-
-async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 
 function makeFixture() {
@@ -74,27 +57,37 @@ function makeFixture() {
     JSON.stringify({ appliedId: "abc", entries: [{ id: "abc", name: "opencodex" }] }),
   );
   fs.writeFileSync(path.join(configLibraryDir, "abc.json"), "{}");
-
-  return {
-    home,
-    configLibraryDir,
-    relayDir,
-    environment: {
-      ...process.env,
-      HOME: home,
-      USERPROFILE: home,
-      EPSILON_API_KEY: API_KEY,
-      EPSILON_CLAUDE_DESKTOP_CONFIG_DIR: configLibraryDir,
-      EPSILON_CLAUDE_DESKTOP_HOME: relayDir,
-    },
+  const environment = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    EPSILON_API_KEY: API_KEY,
+    EPSILON_CLAUDE_DESKTOP_CONFIG_DIR: configLibraryDir,
+    EPSILON_CLAUDE_DESKTOP_HOME: relayDir,
   };
+  for (const name of ["EPSILON_BASE_URL", "EPSILON_MODELS", "EPSILON_AUTH_SCHEME", "EPSILON_DEFAULT_BASE_URL"]) delete environment[name];
+  return { home, configLibraryDir, relayDir, environment };
 }
 
-function runScript(fixture, args = [], { stdin = null } = {}) {
+// A leftover relay from an earlier version (plist path stays absent, so launchctl is never run).
+function addOldRelay(fixture) {
+  fs.mkdirSync(fixture.relayDir);
+  fs.writeFileSync(path.join(fixture.relayDir, "relay.json"), "{}");
+  fs.writeFileSync(path.join(fixture.relayDir, "relay.cjs"), "");
+}
+
+function runScript(fixture, args = [], { stdin = null, noNetwork = false } = {}) {
+  const env = { ...fixture.environment };
+  if (noNetwork) {
+    const preload = path.join(fixture.home, "no-network.cjs");
+    fs.writeFileSync(preload, NO_NETWORK);
+    env.NETWORK_LOG = path.join(fixture.home, "network.log");
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require ${JSON.stringify(preload)}`.trim();
+  }
   return new Promise((resolve) => {
     const child = spawn(process.execPath, stdin ? ["-", ...args] : [scriptPath, ...args], {
       cwd: os.tmpdir(),
-      env: fixture.environment,
+      env,
     });
     let stdout = "";
     let stderr = "";
@@ -103,10 +96,6 @@ function runScript(fixture, args = [], { stdin = null } = {}) {
     child.on("close", (status) => resolve({ status, stdout, stderr }));
     child.stdin.end(stdin ?? "");
   });
-}
-
-function apply(fixture, gateway, extraArgs = []) {
-  return runScript(fixture, ["--base-url", gateway.baseUrl, "--no-service", ...extraArgs]);
 }
 
 function readJson(file) {
@@ -120,284 +109,222 @@ function epsilonProfileFile(fixture) {
 }
 
 function backups(fixture, prefix) {
-  return fs
-    .readdirSync(fixture.configLibraryDir)
-    .filter((name) => name.startsWith(`${prefix}.bak-epsilon-`));
+  return fs.readdirSync(fixture.configLibraryDir).filter((name) => name.startsWith(`${prefix}.bak-epsilon-`));
 }
 
-test("a Claude-only gateway is used directly without a relay", async () => {
-  const gateway = await startGateway({
-    modelIds: ["claude-opus-4-5", "claude-opus-4-5[1m]", "claude-sonnet-4-5"],
+function networkLog(fixture) {
+  const file = path.join(fixture.home, "network.log");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+}
+
+test("the default path makes no network request and writes the built-in models", async () => {
+  const fixture = makeFixture();
+  addOldRelay(fixture);
+
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(networkLog(fixture), "");
+  assert.doesNotMatch(result.stdout + result.stderr, new RegExp(API_KEY));
+
+  const meta = readJson(path.join(fixture.configLibraryDir, "_meta.json"));
+  assert.deepEqual(meta.entries[0], { id: "abc", name: "opencodex" });
+  assert.equal(meta.appliedId, meta.entries[1].id);
+
+  const profile = readJson(epsilonProfileFile(fixture));
+  assert.equal(profile.inferenceProvider, "gateway");
+  assert.equal(profile.inferenceGatewayBaseUrl, EPSILON_URL);
+  assert.equal(profile.inferenceGatewayApiKey, API_KEY);
+  assert.equal(profile.inferenceGatewayAuthScheme, "x-api-key");
+  assert.deepEqual(profile.inferenceModels, [
+    { name: "claude-opus-5-5[200k]", anthropicFamilyTier: "opus", isFamilyDefault: true },
+    { name: "claude-sonnet-5-5[200k]", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
+    { name: "claude-fable-5-2[200k]" },
+  ]);
+  assert.equal(fs.existsSync(fixture.relayDir), false);
+  assert.equal(backups(fixture, "_meta.json").length, 1);
+});
+
+test("the default URL from EPSILON_BASE_URL is also used offline", async () => {
+  const fixture = makeFixture();
+  fixture.environment.EPSILON_BASE_URL = EPSILON_URL;
+  const result = await runScript(fixture, ["--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(networkLog(fixture), "");
+  assert.match(result.stdout, /built-in list/);
+});
+
+test("--models and EPSILON_MODELS override the list; --auth-scheme bearer is recorded", async () => {
+  const fixture = makeFixture();
+  const result = await runScript(
+    fixture,
+    ["--base-url", EPSILON_URL, "--no-discover", "--models", "claude-opus-5-5, claude-opus-5-5[1m]", "--auth-scheme", "bearer"],
+    { noNetwork: true },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(networkLog(fixture), "");
+  const profile = readJson(epsilonProfileFile(fixture));
+  assert.equal(profile.inferenceGatewayAuthScheme, undefined);
+  assert.deepEqual(profile.inferenceModels, [
+    { name: "claude-opus-5-5", anthropicFamilyTier: "opus", isFamilyDefault: true, supports1m: true, prefer1m: true },
+  ]);
+
+  const second = makeFixture();
+  second.environment.EPSILON_MODELS = "claude-sonnet-5-5";
+  const viaEnv = await runScript(second, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(viaEnv.status, 0, viaEnv.stderr);
+  assert.deepEqual(readJson(epsilonProfileFile(second)).inferenceModels.map((m) => m.name), ["claude-sonnet-5-5"]);
+});
+
+test("--models with a non-Claude name changes nothing", async () => {
+  const fixture = makeFixture();
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover", "--models", "gpt-6-astra"], {
+    noNetwork: true,
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /need a Claude-style alias/);
+  assert.equal(networkLog(fixture), "");
+  assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
+});
+
+test("a custom gateway reads /relay/models and is used directly without a local relay", async () => {
+  const relay = await startRelay({
+    models: [
+      { name: "claude-opus-4-8-bfb342", label: "gpt-6-astra" },
+      { name: "claude-opus-4-8-bfb342[200k]", label: "gpt-6-astra[200k]" },
+      { name: "claude-sonnet-5-5" },
+    ],
   });
   const fixture = makeFixture();
+  addOldRelay(fixture);
 
   try {
-    const result = await apply(fixture, gateway);
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
     assert.equal(result.status, 0, result.stderr);
-    assert.doesNotMatch(result.stdout + result.stderr, new RegExp(API_KEY));
-
-    const meta = readJson(path.join(fixture.configLibraryDir, "_meta.json"));
-    assert.equal(meta.entries.length, 2);
-    assert.deepEqual(meta.entries[0], { id: "abc", name: "opencodex" });
-    assert.equal(meta.entries[1].name, "epsilon");
-    assert.equal(meta.appliedId, meta.entries[1].id);
+    assert.deepEqual(relay.requests.map((r) => `${r.method} ${r.url}`), ["GET /relay/relay/models"]);
+    assert.equal(relay.requests[0].headers["x-api-key"], API_KEY);
 
     const profile = readJson(epsilonProfileFile(fixture));
-    assert.equal(profile.inferenceProvider, "gateway");
-    assert.equal(profile.inferenceCredentialKind, "static");
-    assert.equal(profile.inferenceGatewayBaseUrl, gateway.baseUrl);
+    assert.equal(profile.inferenceGatewayBaseUrl, relay.baseUrl);
     assert.equal(profile.inferenceGatewayApiKey, API_KEY);
-    assert.equal(profile.inferenceGatewayAuthScheme, undefined);
+    assert.equal(profile.inferenceGatewayAuthScheme, "x-api-key");
     assert.deepEqual(profile.inferenceModels, [
-      {
-        name: "claude-opus-4-5",
-        anthropicFamilyTier: "opus",
-        isFamilyDefault: true,
-        supports1m: true,
-        prefer1m: true,
-      },
-      { name: "claude-sonnet-4-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
+      { name: "claude-opus-4-8-bfb342", labelOverride: "gpt-6-astra", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
+      { name: "claude-opus-4-8-bfb342[200k]", labelOverride: "gpt-6-astra[200k]", anthropicFamilyTier: "opus" },
+      { name: "claude-sonnet-5-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
     ]);
     assert.equal(fs.existsSync(fixture.relayDir), false);
-    assert.equal(backups(fixture, "_meta.json").length, 1);
   } finally {
-    await gateway.close();
+    await relay.close();
   }
 });
 
-test("non-Claude models get Claude-style aliases behind a local relay", async () => {
-  const gateway = await startGateway({
-    modelIds: ["gpt-6-astra", "gpt-6-astra[200k]", "claude-opus-4.5", "claude-opus-4.5[1m]"],
-  });
+test("a custom gateway uses the bearer header with --auth-scheme bearer", async () => {
+  const relay = await startRelay({ acceptedHeader: "authorization", models: [{ name: "claude-opus-5-5" }] });
   const fixture = makeFixture();
-  const port = await freePort();
-
   try {
-    const result = await apply(fixture, gateway, ["--port", String(port)]);
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl, "--auth-scheme", "bearer"]);
     assert.equal(result.status, 0, result.stderr);
-
-    const relayConfig = readJson(path.join(fixture.relayDir, "relay.json"));
-    const profile = readJson(epsilonProfileFile(fixture));
-    assert.equal(profile.inferenceGatewayBaseUrl, `http://127.0.0.1:${port}`);
-    assert.equal(profile.inferenceGatewayApiKey, relayConfig.localToken);
-    assert.notEqual(profile.inferenceGatewayApiKey, API_KEY);
-    assert.doesNotMatch(JSON.stringify(profile), new RegExp(API_KEY));
-
-    const [claude, astra, astraVariant] = [
-      profile.inferenceModels.find((model) => model.name === "claude-opus-4-5"),
-      ...profile.inferenceModels.filter((model) => model.labelOverride?.startsWith("gpt-6-astra")),
-    ];
-    assert.deepEqual(claude, {
-      name: "claude-opus-4-5",
-      anthropicFamilyTier: "opus",
-      isFamilyDefault: true,
-      supports1m: true,
-      prefer1m: true,
-    });
-    assert.match(astra.name, /^claude-opus-4-8-[0-9a-f]{6}$/);
-    assert.equal(astra.isFamilyDefault, undefined);
-    assert.equal(astra.behavesAs, "claude-opus-4-8");
-    assert.equal(astraVariant.name, `${astra.name}[200k]`);
-    assert.equal(astraVariant.behavesAs, undefined);
-
-    assert.equal(relayConfig.routes[astra.name], "gpt-6-astra");
-    assert.equal(relayConfig.routes[astraVariant.name], "gpt-6-astra[200k]");
-    assert.equal(relayConfig.routes["claude-opus-4-5"], "claude-opus-4.5");
+    assert.equal(relay.requests[0].headers.authorization, `Bearer ${API_KEY}`);
+    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayAuthScheme, undefined);
   } finally {
-    await gateway.close();
+    await relay.close();
   }
 });
 
-test("the relay translates model names, swaps credentials, and streams responses", async () => {
-  const gateway = await startGateway({ modelIds: ["gpt-6-astra", "claude-opus-4.5"] });
-  const fixture = makeFixture();
-  const port = await freePort();
-  await apply(fixture, gateway, ["--port", String(port)]);
-  const { localToken, routes } = readJson(path.join(fixture.relayDir, "relay.json"));
-  const aliasName = Object.keys(routes).find((name) => routes[name] === "gpt-6-astra");
-
-  const relay = spawn(process.execPath, [path.join(fixture.relayDir, "relay.cjs")], {
-    stdio: "ignore",
-  });
-  try {
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      const ready = await fetch(`http://127.0.0.1:${port}/relay-health`).catch(() => null);
-      if (ready?.ok) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-
-    const send = (model, token = localToken) =>
-      fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-        body: JSON.stringify({ model, stream: true }),
-      });
-
-    const response = await send(aliasName);
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), "event: one\nevent: two\n");
-    const upstream = gateway.requests.at(-1);
-    assert.equal(upstream.url, "/proxycv/v1/messages?beta=true");
-    assert.equal(upstream.headers.authorization, `Bearer ${API_KEY}`);
-    assert.deepEqual(JSON.parse(upstream.body), { model: "gpt-6-astra", stream: true });
-
-    await (await send("claude-opus-4-5[1m]")).text();
-    assert.equal(JSON.parse(gateway.requests.at(-1).body).model, "claude-opus-4.5[1m]");
-
-    await (await send("claude-sonnet-5")).text();
-    assert.equal(JSON.parse(gateway.requests.at(-1).body).model, "claude-sonnet-5");
-
-    const requestCount = gateway.requests.length;
-    assert.equal((await send(aliasName, "wrong-token")).status, 401);
-    assert.equal(gateway.requests.length, requestCount);
-  } finally {
-    relay.kill();
-    await gateway.close();
-  }
-});
-
-test("falls back to the x-api-key header and records the auth scheme", async () => {
-  const gateway = await startGateway({ acceptedHeader: "x-api-key", modelIds: ["claude-opus-4-5"] });
-  const fixture = makeFixture();
-
-  try {
-    const result = await apply(fixture, gateway);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayAuthScheme, "x-api-key");
-  } finally {
-    await gateway.close();
-  }
-});
-
-test("changes nothing when the gateway rejects the key", async () => {
-  const gateway = await startGateway({ modelIds: ["claude-opus-4-5"] });
+test("changes nothing when the relay rejects the key", async () => {
+  const relay = await startRelay({ models: [{ name: "claude-opus-5-5" }] });
   const fixture = makeFixture();
   fixture.environment.EPSILON_API_KEY = "wrong";
   const metaBefore = fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8");
-
   try {
-    const result = await apply(fixture, gateway);
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /rejected the API key/);
-    assert.equal(
-      fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8"),
-      metaBefore,
-    );
+    assert.equal(relay.requests.length, 1);
+    assert.equal(fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8"), metaBefore);
     assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
-    assert.equal(fs.existsSync(fixture.relayDir), false);
   } finally {
-    await gateway.close();
+    await relay.close();
   }
 });
 
-test("a gateway with only non-Claude models works through aliases", async () => {
-  const gateway = await startGateway({ modelIds: ["gpt-6-astra"] });
+test("changes nothing when the relay lists no models", async () => {
+  const relay = await startRelay({ models: [] });
   const fixture = makeFixture();
-
   try {
-    const result = await apply(fixture, gateway);
-    assert.equal(result.status, 0, result.stderr);
-
-    const [model] = readJson(epsilonProfileFile(fixture)).inferenceModels;
-    assert.match(model.name, /^claude-opus-4-8-[0-9a-f]{6}$/);
-    assert.equal(model.labelOverride, "gpt-6-astra");
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /returned no models/);
+    assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
   } finally {
-    await gateway.close();
+    await relay.close();
   }
 });
 
 test("reads the key from the Epsilon CLI credentials file", async () => {
-  const gateway = await startGateway({ modelIds: ["claude-opus-4-5"] });
   const fixture = makeFixture();
   delete fixture.environment.EPSILON_API_KEY;
   fs.mkdirSync(path.join(fixture.home, ".epsilon-cli"));
-  fs.writeFileSync(
-    path.join(fixture.home, ".epsilon-cli", "credentials.json"),
-    JSON.stringify({ apiKey: API_KEY }),
-  );
-
-  try {
-    const result = await apply(fixture, gateway);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayApiKey, API_KEY);
-  } finally {
-    await gateway.close();
-  }
+  fs.writeFileSync(path.join(fixture.home, ".epsilon-cli", "credentials.json"), JSON.stringify({ apiKey: API_KEY }));
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayApiKey, API_KEY);
 });
 
 test("reapplying reuses the profile and backs it up", async () => {
-  const gateway = await startGateway({ modelIds: ["claude-opus-4-5"] });
   const fixture = makeFixture();
-
-  try {
-    await apply(fixture, gateway);
-    const profileFile = epsilonProfileFile(fixture);
-    const result = await apply(fixture, gateway);
-
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(epsilonProfileFile(fixture), profileFile);
-    assert.equal(readJson(path.join(fixture.configLibraryDir, "_meta.json")).entries.length, 2);
-    assert.equal(backups(fixture, "_meta.json").length, 1);
-    assert.equal(backups(fixture, path.basename(profileFile)).length, 1);
-  } finally {
-    await gateway.close();
-  }
+  await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  const profileFile = epsilonProfileFile(fixture);
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(epsilonProfileFile(fixture), profileFile);
+  assert.equal(readJson(path.join(fixture.configLibraryDir, "_meta.json")).entries.length, 2);
+  assert.equal(backups(fixture, "_meta.json").length, 1);
+  assert.equal(backups(fixture, path.basename(profileFile)).length, 1);
 });
 
 test("--revert restores the previous profile and removes the epsilon profile and relay", async () => {
-  const gateway = await startGateway({ modelIds: ["gpt-6-astra", "claude-opus-4-5"] });
   const fixture = makeFixture();
   const metaBefore = fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8");
+  await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  const profileFile = epsilonProfileFile(fixture);
+  addOldRelay(fixture);
 
-  try {
-    await apply(fixture, gateway);
-    const profileFile = epsilonProfileFile(fixture);
-    assert.equal(fs.existsSync(fixture.relayDir), true);
+  const result = await runScript(fixture, ["--revert"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8"), metaBefore);
+  assert.equal(fs.existsSync(profileFile), false);
+  assert.equal(fs.existsSync(fixture.relayDir), false);
 
-    const result = await runScript(fixture, ["--revert"]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(
-      fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8"),
-      metaBefore,
-    );
-    assert.equal(fs.existsSync(profileFile), false);
-    assert.equal(fs.existsSync(fixture.relayDir), false);
-
-    const second = await runScript(fixture, ["--revert"]);
-    assert.equal(second.status, 1);
-    assert.match(second.stderr, /No epsilon profile/);
-  } finally {
-    await gateway.close();
-  }
+  const second = await runScript(fixture, ["--revert"]);
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /No epsilon profile/);
 });
 
 test("works when piped to node on stdin and creates a missing config library", async () => {
-  const gateway = await startGateway({ modelIds: ["claude-opus-4-5"] });
   const fixture = makeFixture();
   fs.rmSync(fixture.configLibraryDir, { recursive: true });
-
-  try {
-    const result = await runScript(fixture, ["--base-url", gateway.baseUrl], {
-      stdin: fs.readFileSync(scriptPath),
-    });
-    assert.equal(result.status, 0, result.stderr);
-
-    const meta = readJson(path.join(fixture.configLibraryDir, "_meta.json"));
-    assert.deepEqual(meta.entries.map((entry) => entry.name), ["epsilon"]);
-    assert.equal(meta.appliedId, meta.entries[0].id);
-  } finally {
-    await gateway.close();
-  }
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], {
+    stdin: fs.readFileSync(scriptPath),
+    noNetwork: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(networkLog(fixture), "");
+  const meta = readJson(path.join(fixture.configLibraryDir, "_meta.json"));
+  assert.deepEqual(meta.entries.map((entry) => entry.name), ["epsilon"]);
 });
 
-test("rejects unknown arguments and invalid ports", async () => {
-  const unknown = await runScript(makeFixture(), ["--nope"]);
-  assert.equal(unknown.status, 1);
-  assert.match(unknown.stderr, /Unknown argument: --nope/);
-
-  const badPort = await runScript(makeFixture(), ["--port", "99999"]);
-  assert.equal(badPort.status, 1);
-  assert.match(badPort.stderr, /--port must be a number/);
+test("rejects unknown arguments, removed flags, and invalid auth schemes", async () => {
+  for (const [args, pattern] of [
+    [["--nope"], /Unknown argument: --nope/],
+    [["--port", "1234"], /Unknown argument: --port/],
+    [["--auth-scheme", "basic"], /--auth-scheme must be one of/],
+    [["--models", " , "], /model list is empty/],
+  ]) {
+    const result = await runScript(makeFixture(), args, { noNetwork: true });
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr, pattern);
+  }
 });
 
 test("resolves the Claude-3p config library for each platform", () => {
@@ -410,19 +337,108 @@ test("resolves the Claude-3p config library for each platform", () => {
     "/home/a/.config/Claude-3p/configLibrary",
   );
   assert.equal(
-    resolveConfigLibraryDir({
-      env: { LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local" },
-      platform: "win32",
-      home: "C:\\Users\\a",
-    }),
+    resolveConfigLibraryDir({ env: { LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local" }, platform: "win32", home: "C:\\Users\\a" }),
     "C:\\Users\\a\\AppData\\Local\\Claude-3p\\configLibrary",
   );
 });
 
 test("buildModels marks one default per family and never defaults an alias", () => {
   const { models } = buildModels(["gpt-6-astra", "claude-opus-4-1", "claude-opus-4-5"]);
-  assert.deepEqual(
-    models.map((model) => model.isFamilyDefault ?? false),
-    [false, true, false],
-  );
+  assert.deepEqual(models.map((model) => model.isFamilyDefault ?? false), [false, true, false]);
+});
+
+async function startModelsGateway({ modelIds, status = 200, acceptedHeader = "x-api-key" }) {
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    requests.push({ method: request.method, url: request.url, headers: request.headers });
+    const accepted = acceptedHeader === "authorization"
+      ? request.headers.authorization === `Bearer ${API_KEY}`
+      : request.headers["x-api-key"] === API_KEY;
+    if (!accepted) return response.writeHead(401).end("{}");
+    if (request.url !== "/proxycv/v1/models") return response.writeHead(404).end("{}");
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(JSON.stringify({ data: modelIds.map((id) => ({ id })) }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    requests,
+    baseUrl: `http://127.0.0.1:${server.address().port}/proxycv`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function asDefaultGateway(fixture, gateway) {
+  fixture.environment.EPSILON_DEFAULT_BASE_URL = gateway.baseUrl;
+  return ["--base-url", gateway.baseUrl];
+}
+
+test("discovery makes exactly one /v1/models request and prints MODEL_ALIASES", async () => {
+  const gateway = await startModelsGateway({
+    modelIds: ["gpt-6-astra", "gpt-6-astra[200k]", "claude-opus-5-5", "claude-opus-5-5[1m]"],
+  });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, asDefaultGateway(fixture, gateway));
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(gateway.requests.map((r) => `${r.method} ${r.url}`), ["GET /proxycv/v1/models"]);
+    assert.equal(gateway.requests[0].headers["x-api-key"], API_KEY);
+
+    const profile = readJson(epsilonProfileFile(fixture));
+    const astra = profile.inferenceModels.find((m) => m.labelOverride === "gpt-6-astra");
+    assert.match(astra.name, /^claude-opus-4-8-[0-9a-f]{6}$/);
+    assert.equal(astra.behavesAs, "claude-opus-4-8");
+    assert.ok(profile.inferenceModels.some((m) => m.name === `${astra.name}[200k]`));
+    assert.ok(profile.inferenceModels.some((m) => m.name === "claude-opus-5-5" && m.supports1m));
+    assert.equal(profile.inferenceGatewayAuthScheme, "x-api-key");
+
+    const line = result.stdout.split("\n").find((l) => l.startsWith("MODEL_ALIASES="));
+    assert.deepEqual(JSON.parse(line.slice("MODEL_ALIASES=".length)), { [astra.name]: "gpt-6-astra" });
+    assert.doesNotMatch(result.stdout + result.stderr, new RegExp(API_KEY));
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("discovery falls back to bearer when x-api-key is rejected", async () => {
+  const gateway = await startModelsGateway({ modelIds: ["claude-opus-5-5"], acceptedHeader: "authorization" });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, asDefaultGateway(fixture, gateway));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(gateway.requests.length, 2);
+    assert.ok(gateway.requests.every((r) => r.url === "/proxycv/v1/models"));
+    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayAuthScheme, undefined);
+    assert.doesNotMatch(result.stdout, /MODEL_ALIASES/);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("a failed discovery falls back to the built-in list", async () => {
+  const gateway = await startModelsGateway({ modelIds: ["claude-opus-5-5"], status: 500 });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, asDefaultGateway(fixture, gateway));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(gateway.requests.length, 1);
+    assert.match(result.stdout, /built-in list \(discovery failed: HTTP 500/);
+    assert.deepEqual(readJson(epsilonProfileFile(fixture)).inferenceModels.map((m) => m.name), [
+      "claude-opus-5-5[200k]", "claude-sonnet-5-5[200k]", "claude-fable-5-2[200k]",
+    ]);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("--no-discover makes zero requests to the default gateway", async () => {
+  const gateway = await startModelsGateway({ modelIds: ["gpt-6-astra"] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, [...asDefaultGateway(fixture, gateway), "--no-discover"], { noNetwork: true });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(gateway.requests.length, 0);
+    assert.equal(networkLog(fixture), "");
+  } finally {
+    await gateway.close();
+  }
 });
