@@ -426,18 +426,3 @@ test("buildModels marks one default per family and never defaults an alias", () 
     [false, true, false],
   );
 });
-
-test("routes a Haiku alias to the default Sonnet for thread titles when the relay is in use", async () => {
-  const { default: nodeAssert } = await import("node:assert/strict");
-  const { createRequire } = await import("node:module");
-  const { buildModels: build } = createRequire(import.meta.url)("../epsilon-claude-desktop.cjs");
-
-  const withRelay = build(["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra"]);
-  nodeAssert.equal(withRelay.routes["claude-haiku-4-5"], "claude-sonnet-5-5");
-  const haiku = withRelay.models.find((m) => m.name === "claude-haiku-4-5");
-  nodeAssert.equal(haiku.anthropicFamilyTier, "haiku");
-  nodeAssert.equal(haiku.isFamilyDefault, true);
-
-  nodeAssert.deepEqual(build(["claude-sonnet-5-5"]).routes, {});
-  nodeAssert.equal(build(["claude-sonnet-5-5", "claude-haiku-4-5", "gpt-6-astra"]).routes["claude-haiku-4-5"], undefined);
-});

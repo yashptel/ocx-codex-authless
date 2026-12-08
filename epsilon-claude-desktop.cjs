@@ -16,7 +16,6 @@ const MODEL_FAMILIES = ["opus", "sonnet", "haiku"];
 const ANTHROPIC_MODEL_ID = /(^|\/)claude-/;
 const ALIAS_PREFIX = "claude-opus-4-8-";
 const ALIAS_BEHAVES_AS = "claude-opus-4-8";
-const HAIKU_FALLBACK_NAME = "claude-haiku-4-5";
 const SERVICE_LABEL = "com.epsilon.claude-desktop-relay";
 
 const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--port <port>] [--no-service] [--revert]
@@ -313,23 +312,6 @@ function buildModels(ids) {
 
       return model;
     });
-
-  // Claude Desktop names threads with a Haiku-tier model. Without one the title
-  // request fails, so route a Haiku alias to the gateway's default Sonnet. This
-  // needs the relay, so it is only added when the relay is already in use.
-  if (!familiesWithDefault.has("haiku") && Object.keys(routes).length > 0) {
-    const sonnet = models.find((m) => m.anthropicFamilyTier === "sonnet" && m.isFamilyDefault);
-    if (sonnet) {
-      const target = routes[sonnet.name] ?? ids.find((id) => id.replace(/(\d)\.(\d)/g, "$1-$2") === sonnet.name) ?? sonnet.name;
-      models.push({
-        name: HAIKU_FALLBACK_NAME,
-        labelOverride: `${target} (for titles)`,
-        anthropicFamilyTier: "haiku",
-        isFamilyDefault: true,
-      });
-      routes[HAIKU_FALLBACK_NAME] = target;
-    }
-  }
 
   return { models, routes };
 }
