@@ -15,6 +15,7 @@ const AUTH_SCHEMES = ["bearer", "x-api-key"];
 const MODEL_FAMILIES = ["opus", "sonnet", "haiku"];
 const ANTHROPIC_MODEL_ID = /(^|\/)claude-/;
 const ALIAS_PREFIX = "claude-opus-4-8-";
+const ALIAS_BEHAVES_AS = "claude-opus-4-8";
 const SERVICE_LABEL = "com.epsilon.claude-desktop-relay";
 
 const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--port <port>] [--no-service] [--revert]
@@ -244,7 +245,12 @@ function buildModels(ids) {
         : aliasFor(id);
       const model = { name };
 
-      if (!isClaude) model.labelOverride = id;
+      if (!isClaude) {
+        model.labelOverride = id;
+        // The 200k variant keeps no behavesAs, because sessions would otherwise
+        // assume the 1M context window of the Claude model it behaves as.
+        if (!id.endsWith("]")) model.behavesAs = ALIAS_BEHAVES_AS;
+      }
       if (name !== id) routes[name] = id;
 
       const family = MODEL_FAMILIES.find((candidate) => name.includes(candidate));

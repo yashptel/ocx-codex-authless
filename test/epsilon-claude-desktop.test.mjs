@@ -196,7 +196,9 @@ test("non-Claude models get Claude-style aliases behind a local relay", async ()
     });
     assert.match(astra.name, /^claude-opus-4-8-[0-9a-f]{6}$/);
     assert.equal(astra.isFamilyDefault, undefined);
+    assert.equal(astra.behavesAs, "claude-opus-4-8");
     assert.equal(astraVariant.name, `${astra.name}[200k]`);
+    assert.equal(astraVariant.behavesAs, undefined);
 
     assert.equal(relayConfig.routes[astra.name], "gpt-6-astra");
     assert.equal(relayConfig.routes[astraVariant.name], "gpt-6-astra[200k]");
