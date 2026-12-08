@@ -126,8 +126,8 @@ test("applies a gateway profile built from the gateway's model list", async () =
         prefer1m: true,
       },
       { name: "claude-sonnet-4-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
-      { name: "gpt-x" },
     ]);
+    assert.match(result.stdout, /Skipped .*: gpt-x/);
     assert.equal(backups(fixture, "_meta.json").length, 1);
   } finally {
     await gateway.close();

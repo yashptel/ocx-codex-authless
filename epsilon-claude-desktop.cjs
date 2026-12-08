@@ -12,6 +12,7 @@ const BACKUP_MARKER = "bak-epsilon";
 const ONE_MILLION_SUFFIX = "[1m]";
 const AUTH_SCHEMES = ["bearer", "x-api-key"];
 const MODEL_FAMILIES = ["opus", "sonnet", "haiku"];
+const ANTHROPIC_MODEL_ID = /(^|\/)claude-/;
 
 const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--revert]
 
@@ -340,7 +341,12 @@ async function run(
 
   const key = findApiKey(environment, home);
   const { authScheme, ids } = await fetchModelIds(options.baseUrl, key);
-  const models = buildModels(ids);
+  const supportedIds = ids.filter((id) => ANTHROPIC_MODEL_ID.test(id));
+  const skippedIds = ids.filter((id) => !ANTHROPIC_MODEL_ID.test(id));
+  if (supportedIds.length === 0) {
+    throw new Error("The gateway lists no Claude models, which Claude Desktop requires.");
+  }
+  const models = buildModels(supportedIds);
   const applied = applyProfile({
     configLibraryDir,
     baseUrl: options.baseUrl,
@@ -356,6 +362,7 @@ async function run(
     baseUrl: options.baseUrl,
     authScheme,
     modelCount: models.length,
+    skippedIds,
     ...applied,
   };
 }
@@ -377,6 +384,11 @@ function printSummary(result) {
     lines.push(`Profile: ${result.profileFile}`);
     lines.push(`Gateway: ${result.baseUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount}`);
+    if (result.skippedIds.length > 0) {
+      lines.push(
+        `Skipped (Claude Desktop only lists Claude model names): ${result.skippedIds.join(", ")}`,
+      );
+    }
     for (const backup of result.backups) lines.push(`Backup: ${backup}`);
   }
 
