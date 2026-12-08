@@ -26,7 +26,7 @@ const STATIC_MODELS = [
   "claude-fable-5-2[200k]",
 ];
 
-const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--models <list>] [--auth-scheme <scheme>] [--upstream-url <url>] [--no-discover] [--revert]
+const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--models <list>] [--extra-models <list>] [--auth-scheme <scheme>] [--upstream-url <url>] [--no-discover] [--revert]
 
 Point Claude Desktop at the Epsilon gateway by adding an "epsilon" profile to its
 third-party inference configuration and applying it.
@@ -49,6 +49,9 @@ then a hidden prompt on the terminal.
   --models <list>        Comma-separated model names to list instead. Also EPSILON_MODELS.
                          Default: ${STATIC_MODELS.join(",")}
   --auth-scheme <scheme> x-api-key or bearer. Also EPSILON_AUTH_SCHEME. Default: ${DEFAULT_AUTH_SCHEME}
+  --extra-models <list>  Comma-separated model IDs added to the discovered (or built-in) list,
+                         e.g. models /v1/models omits. Also EPSILON_EXTRA_MODELS. Non-Claude IDs
+                         get an alias. A model not on your plan still shows but fails when used.
   --upstream-url <url>   Where /v1/models is read from. Also EPSILON_UPSTREAM_URL. Default: the Epsilon gateway.
   --no-discover          Do not call /v1/models; use --models or the built-in list.
   --revert               Remove the epsilon profile and any local relay, and restore the previous profile.`;
@@ -80,8 +83,8 @@ function normalizeBaseUrl(value) {
 }
 
 function parseArgs(argv) {
-  const options = { baseUrl: null, upstreamUrl: null, models: null, authScheme: null, discover: true, revert: false };
-  const valueFlags = ["--base-url", "--upstream-url", "--models", "--auth-scheme"];
+  const options = { baseUrl: null, upstreamUrl: null, models: null, extraModels: null, authScheme: null, discover: true, revert: false };
+  const valueFlags = ["--base-url", "--upstream-url", "--models", "--extra-models", "--auth-scheme"];
 
   for (let index = 0; index < argv.length; index += 1) {
     const [flag, inlineValue] = argv[index].split(/=(.*)/s, 2);
@@ -107,6 +110,8 @@ function parseArgs(argv) {
       options.baseUrl = normalizeBaseUrl(value);
     } else if (flag === "--upstream-url") {
       options.upstreamUrl = normalizeBaseUrl(value);
+    } else if (flag === "--extra-models") {
+      options.extraModels = parseModelList(value);
     } else if (flag === "--models") {
       options.models = parseModelList(value);
     } else {
@@ -265,6 +270,10 @@ function parseModelList(value) {
   const ids = String(value).split(",").map((id) => id.trim()).filter(Boolean);
   if (ids.length === 0) throw new Error("The model list is empty.");
   return ids;
+}
+
+function mergeIds(...lists) {
+  return [...new Set(lists.flat())];
 }
 
 function isEpsilonGateway(baseUrl, env) {
@@ -551,6 +560,7 @@ async function run(
   }
 
   const modelList = options.models ?? parseModelList(environmentValue(environment, "EPSILON_MODELS"));
+  const extraIds = options.extraModels ?? parseModelList(environmentValue(environment, "EPSILON_EXTRA_MODELS")) ?? [];
   options.baseUrl = resolveBaseUrl(options, environment);
   const authScheme = resolveAuthScheme(options, environment);
   const key = findApiKey(environment, home);
@@ -574,7 +584,7 @@ async function run(
   if (options.discover && !modelList) {
     const discovered = await discoverModelIds(upstreamUrl, key, authScheme);
     if (discovered.ids) {
-      const built = buildModels(discovered.ids);
+      const built = buildModels(mergeIds(discovered.ids, extraIds));
       models = built.models;
       aliases = modelAliases(built.routes);
       // The Epsilon gateway takes whichever scheme it accepted; a relay keeps the user's.
@@ -584,13 +594,20 @@ async function run(
       discoveryError = discovered.error;
     }
   }
-  if (!models && modelList) {
-    models = modelsFromIds(modelList);
-    modelSource = "--models";
-  } else if (!models) {
-    models = modelsFromIds(STATIC_MODELS);
-    modelSource = discoveryError ? `built-in list (discovery failed: ${discoveryError})` : "built-in list";
+  if (!models) {
+    const baseIds = modelList ?? STATIC_MODELS;
+    if (extraIds.length > 0) {
+      const built = buildModels(mergeIds(baseIds, extraIds));
+      models = built.models;
+      aliases = modelAliases(built.routes);
+    } else {
+      models = modelsFromIds(baseIds);
+    }
+    modelSource = modelList
+      ? "--models"
+      : discoveryError ? `built-in list (discovery failed: ${discoveryError})` : "built-in list";
   }
+  if (extraIds.length > 0) modelSource += ` + ${extraIds.length} extra`;
 
   if (!epsilon && aliases) {
     const relay = await readRelayAliases(options.baseUrl, key, authScheme);

@@ -65,7 +65,7 @@ function makeFixture() {
     EPSILON_CLAUDE_DESKTOP_CONFIG_DIR: configLibraryDir,
     EPSILON_CLAUDE_DESKTOP_HOME: relayDir,
   };
-  for (const name of ["EPSILON_BASE_URL", "EPSILON_MODELS", "EPSILON_AUTH_SCHEME", "EPSILON_DEFAULT_BASE_URL"]) delete environment[name];
+  for (const name of ["EPSILON_BASE_URL", "EPSILON_MODELS", "EPSILON_AUTH_SCHEME", "EPSILON_DEFAULT_BASE_URL", "EPSILON_EXTRA_MODELS"]) delete environment[name];
   // Safety net: discovery for a custom gateway can never reach the real upstream.
   environment.EPSILON_UPSTREAM_URL = "http://127.0.0.1:9/never";
   return { home, configLibraryDir, relayDir, environment };
@@ -466,6 +466,74 @@ test("--no-discover with a custom gateway makes no request at all", async () => 
     const profile = readJson(epsilonProfileFile(fixture));
     assert.equal(profile.inferenceGatewayBaseUrl, relay.baseUrl);
     assert.equal(profile.inferenceModels.length, 3);
+  } finally {
+    await upstream.close();
+    await relay.close();
+  }
+});
+
+function aliasesLine(stdout) {
+  const line = stdout.split("\n").find((l) => l.startsWith("MODEL_ALIASES="));
+  return line ? JSON.parse(line.slice("MODEL_ALIASES=".length)) : null;
+}
+
+test("--extra-models merges with discovery, dedupes, defaults haiku and aliases GPT", async () => {
+  const gateway = await startModelsGateway({ modelIds: ["claude-opus-5-5", "gpt-6-astra"] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, [
+      ...asDefaultGateway(fixture, gateway),
+      "--extra-models", " claude-haiku-5.5, gpt-6.2-sol,,gpt-6-astra, claude-opus-5-5,gpt-6.2-sol ",
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(gateway.requests.length, 1);
+    const models = readJson(epsilonProfileFile(fixture)).inferenceModels;
+    assert.equal(models.length, 4);
+    assert.equal(models.filter((m) => m.name === "claude-opus-5-5").length, 1);
+    assert.deepEqual(models.find((m) => m.name === "claude-haiku-5-5"), {
+      name: "claude-haiku-5-5", anthropicFamilyTier: "haiku", isFamilyDefault: true,
+    });
+    const sol = models.find((m) => m.labelOverride === "gpt-6.2-sol");
+    assert.match(sol.name, /^claude-opus-4-8-[0-9a-f]{6}$/);
+    assert.equal(sol.behavesAs, "claude-opus-4-8");
+    const aliases = aliasesLine(result.stdout);
+    assert.equal(aliases[sol.name], "gpt-6.2-sol");
+    assert.equal(Object.values(aliases).filter((v) => v === "gpt-6-astra").length, 1);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("--extra-models works with --no-discover and EPSILON_EXTRA_MODELS", async () => {
+  const fixture = makeFixture();
+  fixture.environment.EPSILON_EXTRA_MODELS = "gpt-6.2-astra, claude-haiku-5.5";
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(networkLog(fixture), "");
+  const names = readJson(epsilonProfileFile(fixture)).inferenceModels.map((m) => m.labelOverride ?? m.name);
+  assert.deepEqual(names, [
+    "claude-opus-5-5[200k]", "claude-sonnet-5-5[200k]", "claude-fable-5-2[200k]", "gpt-6.2-astra", "claude-haiku-5-5",
+  ]);
+  assert.deepEqual(Object.values(aliasesLine(result.stdout)), ["gpt-6.2-astra"]);
+
+  const inline = makeFixture();
+  const viaFlag = await runScript(inline, ["--base-url", EPSILON_URL, "--no-discover", "--extra-models=claude-haiku-5.5"], { noNetwork: true });
+  assert.equal(viaFlag.status, 0, viaFlag.stderr);
+  assert.ok(readJson(epsilonProfileFile(inline)).inferenceModels.some((m) => m.name === "claude-haiku-5-5"));
+});
+
+test("extra aliases on a custom gateway appear in the relay mismatch warning", async () => {
+  const upstream = await startModelsGateway({ modelIds: ["claude-opus-5-5"] });
+  const relay = await startRelay({ models: [] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, [
+      "--base-url", relay.baseUrl, "--upstream-url", upstream.baseUrl, "--extra-models", "gpt-6.2-sol",
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const [alias] = Object.keys(aliasesLine(result.stdout));
+    assert.match(result.stdout, new RegExp(`${alias} is missing \\(should map to gpt-6.2-sol\\)`));
+    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayBaseUrl, relay.baseUrl);
   } finally {
     await upstream.close();
     await relay.close();
