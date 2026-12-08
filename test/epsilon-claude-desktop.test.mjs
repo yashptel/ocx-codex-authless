@@ -66,6 +66,8 @@ function makeFixture() {
     EPSILON_CLAUDE_DESKTOP_HOME: relayDir,
   };
   for (const name of ["EPSILON_BASE_URL", "EPSILON_MODELS", "EPSILON_AUTH_SCHEME", "EPSILON_DEFAULT_BASE_URL"]) delete environment[name];
+  // Safety net: discovery for a custom gateway can never reach the real upstream.
+  environment.EPSILON_UPSTREAM_URL = "http://127.0.0.1:9/never";
   return { home, configLibraryDir, relayDir, environment };
 }
 
@@ -184,81 +186,6 @@ test("--models with a non-Claude name changes nothing", async () => {
   assert.match(result.stderr, /need a Claude-style alias/);
   assert.equal(networkLog(fixture), "");
   assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
-});
-
-test("a custom gateway reads /relay/models and is used directly without a local relay", async () => {
-  const relay = await startRelay({
-    models: [
-      { name: "claude-opus-4-8-bfb342", label: "gpt-6-astra" },
-      { name: "claude-opus-4-8-bfb342[200k]", label: "gpt-6-astra[200k]" },
-      { name: "claude-sonnet-5-5" },
-    ],
-  });
-  const fixture = makeFixture();
-  addOldRelay(fixture);
-
-  try {
-    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(relay.requests.map((r) => `${r.method} ${r.url}`), ["GET /relay/relay/models"]);
-    assert.equal(relay.requests[0].headers["x-api-key"], API_KEY);
-
-    const profile = readJson(epsilonProfileFile(fixture));
-    assert.equal(profile.inferenceGatewayBaseUrl, relay.baseUrl);
-    assert.equal(profile.inferenceGatewayApiKey, API_KEY);
-    assert.equal(profile.inferenceGatewayAuthScheme, "x-api-key");
-    assert.deepEqual(profile.inferenceModels, [
-      { name: "claude-opus-4-8-bfb342", labelOverride: "gpt-6-astra", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
-      { name: "claude-opus-4-8-bfb342[200k]", labelOverride: "gpt-6-astra[200k]", anthropicFamilyTier: "opus" },
-      { name: "claude-sonnet-5-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
-    ]);
-    assert.equal(fs.existsSync(fixture.relayDir), false);
-  } finally {
-    await relay.close();
-  }
-});
-
-test("a custom gateway uses the bearer header with --auth-scheme bearer", async () => {
-  const relay = await startRelay({ acceptedHeader: "authorization", models: [{ name: "claude-opus-5-5" }] });
-  const fixture = makeFixture();
-  try {
-    const result = await runScript(fixture, ["--base-url", relay.baseUrl, "--auth-scheme", "bearer"]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(relay.requests[0].headers.authorization, `Bearer ${API_KEY}`);
-    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayAuthScheme, undefined);
-  } finally {
-    await relay.close();
-  }
-});
-
-test("changes nothing when the relay rejects the key", async () => {
-  const relay = await startRelay({ models: [{ name: "claude-opus-5-5" }] });
-  const fixture = makeFixture();
-  fixture.environment.EPSILON_API_KEY = "wrong";
-  const metaBefore = fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8");
-  try {
-    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /rejected the API key/);
-    assert.equal(relay.requests.length, 1);
-    assert.equal(fs.readFileSync(path.join(fixture.configLibraryDir, "_meta.json"), "utf8"), metaBefore);
-    assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
-  } finally {
-    await relay.close();
-  }
-});
-
-test("changes nothing when the relay lists no models", async () => {
-  const relay = await startRelay({ models: [] });
-  const fixture = makeFixture();
-  try {
-    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /returned no models/);
-    assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
-  } finally {
-    await relay.close();
-  }
 });
 
 test("reads the key from the Epsilon CLI credentials file", async () => {
@@ -440,5 +367,107 @@ test("--no-discover makes zero requests to the default gateway", async () => {
     assert.equal(networkLog(fixture), "");
   } finally {
     await gateway.close();
+  }
+});
+
+test("a custom gateway discovers upstream and points the profile at the relay", async () => {
+  const upstream = await startModelsGateway({ modelIds: ["gpt-6-astra", "gpt-6-astra[200k]", "claude-opus-5-5", "claude-opus-5-5[1m]"] });
+  const relay = await startRelay({ models: [] });
+  const fixture = makeFixture();
+  addOldRelay(fixture);
+  try {
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl, "--upstream-url", upstream.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(upstream.requests.map((r) => r.url), ["/proxycv/v1/models"]);
+    assert.deepEqual(relay.requests.map((r) => r.url), ["/relay/relay/models"]);
+
+    const profile = readJson(epsilonProfileFile(fixture));
+    assert.equal(profile.inferenceGatewayBaseUrl, relay.baseUrl);
+    assert.equal(profile.inferenceGatewayApiKey, API_KEY);
+    assert.equal(profile.inferenceGatewayAuthScheme, "x-api-key");
+    assert.ok(profile.inferenceModels.some((m) => m.name === "claude-opus-5-5" && m.supports1m));
+    const astra = profile.inferenceModels.find((m) => m.labelOverride === "gpt-6-astra");
+    assert.equal(astra.behavesAs, "claude-opus-4-8");
+    assert.equal(fs.existsSync(fixture.relayDir), false);
+
+    // Empty /relay/models no longer fails; it warns that MODEL_ALIASES is out of date.
+    assert.match(result.stdout, new RegExp(`MODEL_ALIASES=\\{"${astra.name}":"gpt-6-astra"\\}`));
+    assert.match(result.stdout, /Warning: The relay's MODEL_ALIASES is out of date/);
+    assert.match(result.stdout, new RegExp(`${astra.name} is missing`));
+  } finally {
+    await upstream.close();
+    await relay.close();
+  }
+});
+
+test("no warning when the relay's aliases match; a wrong mapping is reported", async () => {
+  const upstream = await startModelsGateway({ modelIds: ["gpt-6-astra", "claude-opus-5-5"] });
+  const { routes } = buildModels(["gpt-6-astra"]);
+  const alias = Object.keys(routes)[0];
+  for (const [label, expectWarning] of [["gpt-6-astra", false], ["gpt-6-luna", true]]) {
+    const relay = await startRelay({ models: [{ name: alias, label }] });
+    const fixture = makeFixture();
+    try {
+      const result = await runScript(fixture, ["--base-url", relay.baseUrl, "--upstream-url", upstream.baseUrl]);
+      assert.equal(result.status, 0, result.stderr);
+      if (expectWarning) assert.match(result.stdout, new RegExp(`${alias} maps to gpt-6-luna, not gpt-6-astra`));
+      else assert.doesNotMatch(result.stdout, /Warning/);
+    } finally {
+      await relay.close();
+    }
+  }
+  await upstream.close();
+});
+
+test("an unreachable /relay/models only warns", async () => {
+  const upstream = await startModelsGateway({ modelIds: ["gpt-6-astra"] });
+  const relay = await startRelay({ models: [], status: 500 });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl, "--upstream-url", upstream.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Warning: Could not check the relay's MODEL_ALIASES \(HTTP 500/);
+    assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayBaseUrl, relay.baseUrl);
+  } finally {
+    await upstream.close();
+    await relay.close();
+  }
+});
+
+test("EPSILON_UPSTREAM_URL sets the discovery base", async () => {
+  const upstream = await startModelsGateway({ modelIds: ["claude-opus-5-5"] });
+  const relay = await startRelay({ models: [] });
+  const fixture = makeFixture();
+  fixture.environment.EPSILON_UPSTREAM_URL = upstream.baseUrl;
+  try {
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(upstream.requests.length, 1);
+    assert.doesNotMatch(result.stdout, /Warning|MODEL_ALIASES/);
+  } finally {
+    await upstream.close();
+    await relay.close();
+  }
+});
+
+test("--no-discover with a custom gateway makes no request at all", async () => {
+  const upstream = await startModelsGateway({ modelIds: ["gpt-6-astra"] });
+  const relay = await startRelay({ models: [] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(
+      fixture,
+      ["--base-url", relay.baseUrl, "--upstream-url", upstream.baseUrl, "--no-discover"],
+      { noNetwork: true },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(networkLog(fixture), "");
+    assert.equal(upstream.requests.length + relay.requests.length, 0);
+    const profile = readJson(epsilonProfileFile(fixture));
+    assert.equal(profile.inferenceGatewayBaseUrl, relay.baseUrl);
+    assert.equal(profile.inferenceModels.length, 3);
+  } finally {
+    await upstream.close();
+    await relay.close();
   }
 });
