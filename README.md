@@ -194,6 +194,32 @@ Native Windows Claude Code has no local sandbox, so this change only affects Des
 
 After it runs, fully quit and reopen Claude Desktop and start a new Code session. Older sessions keep the old rules. A backup is written next to the profile; `--revert` restores the newest one. `ocx claude desktop apply` keeps keys it does not own, so the change survives re-applying. If a managed Claude Desktop policy exists (`/Library/Managed Preferences/<user>/com.anthropic.claudefordesktop.plist` on macOS, `/etc/claude-desktop/managed-settings.json` on Linux, or `HKLM/HKCU\SOFTWARE\Policies\Claude` on Windows), Desktop ignores the local profile and this script has no effect. Custom locations are supported with `OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR` or `CLAUDE_USER_DATA_DIR`.
 
+## Use the Epsilon gateway in Claude Desktop
+
+`epsilon-claude-desktop.cjs` adds an `epsilon` profile to Claude Desktop's third-party inference configuration and applies it, so Chat, Cowork, and Code sessions run through `https://dashboard.epsiloncode.eu/proxycv`. Other profiles in `configLibrary` stay in place.
+
+The API key comes from `EPSILON_API_KEY`, then `~/.epsilon-cli/credentials.json`, then a hidden prompt on the terminal. The script checks the key against `/v1/models` first, using `Authorization: Bearer` and then `x-api-key`, records the scheme the gateway accepts, and writes the returned models into the profile. If the gateway rejects the key, nothing changes.
+
+### macOS and Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node
+curl -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node - --revert
+```
+
+### Windows PowerShell
+
+Set `EPSILON_API_KEY` first, because the hidden prompt needs a Unix terminal. Use `curl.exe` because `curl` may be a PowerShell alias:
+
+```powershell
+curl.exe -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node
+curl.exe -fsSL https://raw.githubusercontent.com/yashptel/ocx-codex-authless/main/epsilon-claude-desktop.cjs | node - --revert
+```
+
+After it runs, fully quit Claude Desktop and reopen it. The script backs up `_meta.json` and any profile it replaces next to them as `*.bak-epsilon-<timestamp>`. `--revert` restores the newest `_meta.json` backup and deletes the `epsilon` profile. `--base-url <url>` points the profile at a different gateway, for example `https://dashboard.epsiloncode.pl/proxycv`.
+
+The profile file holds the key. A managed Claude Desktop policy takes precedence over the local profile, so this script has no effect while one exists. Custom locations are supported with `EPSILON_CLAUDE_DESKTOP_CONFIG_DIR` or `CLAUDE_USER_DATA_DIR`.
+
 ## Remote-pipe warning
 
 `curl ... | node` downloads and immediately executes remote code with your local user permissions. Review the script and prefer a pinned tag or commit. For higher-assurance use, download it first, inspect it, and run the local file instead:
