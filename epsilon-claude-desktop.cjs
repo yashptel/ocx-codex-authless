@@ -397,10 +397,8 @@ function buildModels(ids) {
           model.isFamilyDefault = true;
         }
       }
-      if (oneMillionBases.has(id)) {
-        model.supports1m = true;
-        model.prefer1m = true;
-      }
+      // 1M stays selectable but is not the default: long contexts get billed as Ultra.
+      if (oneMillionBases.has(id)) model.supports1m = true;
 
       return model;
     });
@@ -521,6 +519,35 @@ function applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, plat
   return { profileFile, backups };
 }
 
+// Claude Code compacts at this share of the window, keeping requests well below the
+// size Epsilon bills as Ultra. A value the user already set is left alone.
+const AUTOCOMPACT_KEY = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
+const AUTOCOMPACT_PCT = "70";
+
+function claudeCodeSettingsFile(home) {
+  return path.join(home, ".claude", "settings.json");
+}
+
+function applyAutocompact(home, platform) {
+  const file = claudeCodeSettingsFile(home);
+  const settings = readJson(file) ?? {};
+  if (settings.env?.[AUTOCOMPACT_KEY] !== undefined) return { changed: false, file };
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const backup = fs.existsSync(file) ? backUp(file, platform) : null;
+  settings.env = { ...settings.env, [AUTOCOMPACT_KEY]: AUTOCOMPACT_PCT };
+  replaceFile(file, JSON.stringify(settings, null, 2), platform);
+  return { changed: true, file, backup };
+}
+
+function revertAutocompact(home, platform) {
+  const file = claudeCodeSettingsFile(home);
+  const settings = readJson(file);
+  if (settings?.env?.[AUTOCOMPACT_KEY] !== AUTOCOMPACT_PCT) return;
+  delete settings.env[AUTOCOMPACT_KEY];
+  if (Object.keys(settings.env).length === 0) delete settings.env;
+  replaceFile(file, JSON.stringify(settings, null, 2), platform);
+}
+
 function revertProfile({ configLibraryDir, platform }) {
   const metaFile = path.join(configLibraryDir, "_meta.json");
   const meta = readJson(metaFile);
@@ -556,6 +583,7 @@ async function run(
   if (options.revert) {
     const reverted = revertProfile({ configLibraryDir, platform });
     removeRelay(relayFiles, platform);
+    revertAutocompact(home, platform);
     return { mode: "revert", configLibraryDir, ...reverted };
   }
 
@@ -631,8 +659,10 @@ async function run(
     models,
     platform,
   });
+  const autocompact = applyAutocompact(home, platform);
 
   return {
+    autocompact,
     mode: "apply",
     configLibraryDir,
     gatewayUrl: options.baseUrl,
@@ -663,6 +693,10 @@ function printSummary(result) {
     lines.push(`Gateway: ${result.gatewayUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount} (from ${result.modelSource})`);
     for (const backup of result.backups) lines.push(`Backup: ${backup}`);
+    if (result.autocompact.changed) {
+      lines.push(`Claude Code: set ${AUTOCOMPACT_KEY}=${AUTOCOMPACT_PCT} in ${result.autocompact.file}`);
+      if (result.autocompact.backup) lines.push(`Backup: ${result.autocompact.backup}`);
+    }
     if (result.aliases && Object.keys(result.aliases).length > 0) {
       lines.push("", "Set this on your Dokploy relay so it maps the aliases back:");
       lines.push(`MODEL_ALIASES=${JSON.stringify(result.aliases)}`);

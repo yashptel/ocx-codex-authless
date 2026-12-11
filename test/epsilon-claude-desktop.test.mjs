@@ -167,7 +167,7 @@ test("--models and EPSILON_MODELS override the list; --auth-scheme bearer is rec
   const profile = readJson(epsilonProfileFile(fixture));
   assert.equal(profile.inferenceGatewayAuthScheme, undefined);
   assert.deepEqual(profile.inferenceModels, [
-    { name: "claude-opus-5-5", anthropicFamilyTier: "opus", isFamilyDefault: true, supports1m: true, prefer1m: true },
+    { name: "claude-opus-5-5", anthropicFamilyTier: "opus", isFamilyDefault: true, supports1m: true },
   ]);
 
   const second = makeFixture();
@@ -538,4 +538,36 @@ test("extra aliases on a custom gateway appear in the relay mismatch warning", a
     await upstream.close();
     await relay.close();
   }
+});
+
+test("sets Claude Code auto-compact, keeps other settings, and --revert removes it", async () => {
+  const fixture = makeFixture();
+  const settingsFile = path.join(fixture.home, ".claude", "settings.json");
+  fs.mkdirSync(path.dirname(settingsFile));
+  fs.writeFileSync(settingsFile, JSON.stringify({ model: "opus", env: { FOO: "1" } }));
+
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70/);
+  assert.deepEqual(readJson(settingsFile), { model: "opus", env: { FOO: "1", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "70" } });
+  assert.equal(fs.readdirSync(path.dirname(settingsFile)).filter((n) => n.startsWith("settings.json.bak-epsilon-")).length, 1);
+
+  const reverted = await runScript(fixture, ["--revert"]);
+  assert.equal(reverted.status, 0, reverted.stderr);
+  assert.deepEqual(readJson(settingsFile), { model: "opus", env: { FOO: "1" } });
+});
+
+test("an auto-compact value the user already set is left alone", async () => {
+  const fixture = makeFixture();
+  const settingsFile = path.join(fixture.home, ".claude", "settings.json");
+  fs.mkdirSync(path.dirname(settingsFile));
+  fs.writeFileSync(settingsFile, JSON.stringify({ env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" } }));
+
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /AUTOCOMPACT/);
+  assert.deepEqual(readJson(settingsFile), { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" } });
+
+  await runScript(fixture, ["--revert"]);
+  assert.deepEqual(readJson(settingsFile), { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" } });
 });
