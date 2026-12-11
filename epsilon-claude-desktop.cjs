@@ -519,33 +519,59 @@ function applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, plat
   return { profileFile, backups };
 }
 
-// Claude Code compacts at this share of the window, keeping requests well below the
-// size Epsilon bills as Ultra. A value the user already set is left alone.
-const AUTOCOMPACT_KEY = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
-const AUTOCOMPACT_PCT = "70";
+// Behind a gateway, Claude Code gives these models a 1M window and its "auto" setting
+// compacts near 400K, deep in the range Epsilon bills as Ultra. /autocompact saves a
+// fixed window per model in modelSettings; the installer writes the same value.
+// A number the user already chose for a model is left alone.
+const AUTOCOMPACT_WINDOW = 165000;
+// Written by an earlier installer version; removed on apply and revert.
+const LEGACY_PCT_KEY = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
+const LEGACY_PCT_VALUE = "70";
 
 function claudeCodeSettingsFile(home) {
   return path.join(home, ".claude", "settings.json");
 }
 
-function applyAutocompact(home, platform) {
+function dropLegacyPct(settings) {
+  if (settings.env?.[LEGACY_PCT_KEY] !== LEGACY_PCT_VALUE) return false;
+  delete settings.env[LEGACY_PCT_KEY];
+  if (Object.keys(settings.env).length === 0) delete settings.env;
+  return true;
+}
+
+function applyAutocompact(home, platform, models) {
   const file = claudeCodeSettingsFile(home);
   const settings = readJson(file) ?? {};
-  if (settings.env?.[AUTOCOMPACT_KEY] !== undefined) return { changed: false, file };
+  const names = [...new Set(models.map((model) => model.name.replace(/\[[^\]]+\]$/, "")))];
+  const modelSettings = { ...settings.modelSettings };
+  const updated = names.filter((name) => typeof modelSettings[name]?.autoCompactWindow !== "number");
+  for (const name of updated) {
+    modelSettings[name] = { ...modelSettings[name], autoCompactWindow: AUTOCOMPACT_WINDOW };
+  }
+  const droppedLegacy = dropLegacyPct(settings);
+  if (updated.length === 0 && !droppedLegacy) return { updated, file };
+
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const backup = fs.existsSync(file) ? backUp(file, platform) : null;
-  settings.env = { ...settings.env, [AUTOCOMPACT_KEY]: AUTOCOMPACT_PCT };
+  settings.modelSettings = modelSettings;
   replaceFile(file, JSON.stringify(settings, null, 2), platform);
-  return { changed: true, file, backup };
+  return { updated, file, backup };
 }
 
 function revertAutocompact(home, platform) {
   const file = claudeCodeSettingsFile(home);
   const settings = readJson(file);
-  if (settings?.env?.[AUTOCOMPACT_KEY] !== AUTOCOMPACT_PCT) return;
-  delete settings.env[AUTOCOMPACT_KEY];
-  if (Object.keys(settings.env).length === 0) delete settings.env;
-  replaceFile(file, JSON.stringify(settings, null, 2), platform);
+  if (!settings) return;
+  let changed = dropLegacyPct(settings);
+  for (const [name, entry] of Object.entries(settings.modelSettings ?? {})) {
+    if (entry?.autoCompactWindow !== AUTOCOMPACT_WINDOW) continue;
+    const { autoCompactWindow, ...rest } = entry;
+    if (Object.keys(rest).length === 0) delete settings.modelSettings[name];
+    else settings.modelSettings[name] = rest;
+    changed = true;
+  }
+  if (settings.modelSettings && Object.keys(settings.modelSettings).length === 0) delete settings.modelSettings;
+  if (changed) replaceFile(file, JSON.stringify(settings, null, 2), platform);
 }
 
 function revertProfile({ configLibraryDir, platform }) {
@@ -659,7 +685,7 @@ async function run(
     models,
     platform,
   });
-  const autocompact = applyAutocompact(home, platform);
+  const autocompact = applyAutocompact(home, platform, models);
 
   return {
     autocompact,
@@ -693,10 +719,10 @@ function printSummary(result) {
     lines.push(`Gateway: ${result.gatewayUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount} (from ${result.modelSource})`);
     for (const backup of result.backups) lines.push(`Backup: ${backup}`);
-    if (result.autocompact.changed) {
-      lines.push(`Claude Code: set ${AUTOCOMPACT_KEY}=${AUTOCOMPACT_PCT} in ${result.autocompact.file}`);
-      if (result.autocompact.backup) lines.push(`Backup: ${result.autocompact.backup}`);
+    if (result.autocompact.updated.length > 0) {
+      lines.push(`Claude Code: auto-compact window ${AUTOCOMPACT_WINDOW} for ${result.autocompact.updated.join(", ")} in ${result.autocompact.file}`);
     }
+    if (result.autocompact.backup) lines.push(`Backup: ${result.autocompact.backup}`);
     if (result.aliases && Object.keys(result.aliases).length > 0) {
       lines.push("", "Set this on your Dokploy relay so it maps the aliases back:");
       lines.push(`MODEL_ALIASES=${JSON.stringify(result.aliases)}`);

@@ -540,34 +540,51 @@ test("extra aliases on a custom gateway appear in the relay mismatch warning", a
   }
 });
 
-test("sets Claude Code auto-compact, keeps other settings, and --revert removes it", async () => {
+test("sets a 165000 auto-compact window per model, keeps other settings, and --revert removes it", async () => {
   const fixture = makeFixture();
   const settingsFile = path.join(fixture.home, ".claude", "settings.json");
   fs.mkdirSync(path.dirname(settingsFile));
-  fs.writeFileSync(settingsFile, JSON.stringify({ model: "opus", env: { FOO: "1" } }));
+  fs.writeFileSync(settingsFile, JSON.stringify({
+    model: "opus",
+    env: { FOO: "1", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "70" },
+    modelSettings: { "claude-opus-5-5": { autoCompactWindow: "auto", effort: "high" } },
+  }));
 
   const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70/);
-  assert.deepEqual(readJson(settingsFile), { model: "opus", env: { FOO: "1", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "70" } });
+  assert.match(result.stdout, /auto-compact window 165000/);
+  assert.deepEqual(readJson(settingsFile), {
+    model: "opus",
+    env: { FOO: "1" },
+    modelSettings: {
+      "claude-opus-5-5": { autoCompactWindow: 165000, effort: "high" },
+      "claude-sonnet-5-5": { autoCompactWindow: 165000 },
+      "claude-fable-5-2": { autoCompactWindow: 165000 },
+    },
+  });
   assert.equal(fs.readdirSync(path.dirname(settingsFile)).filter((n) => n.startsWith("settings.json.bak-epsilon-")).length, 1);
 
   const reverted = await runScript(fixture, ["--revert"]);
   assert.equal(reverted.status, 0, reverted.stderr);
-  assert.deepEqual(readJson(settingsFile), { model: "opus", env: { FOO: "1" } });
+  assert.deepEqual(readJson(settingsFile), {
+    model: "opus",
+    env: { FOO: "1" },
+    modelSettings: { "claude-opus-5-5": { effort: "high" } },
+  });
 });
 
-test("an auto-compact value the user already set is left alone", async () => {
+test("a numeric auto-compact window the user chose is left alone", async () => {
   const fixture = makeFixture();
   const settingsFile = path.join(fixture.home, ".claude", "settings.json");
   fs.mkdirSync(path.dirname(settingsFile));
-  fs.writeFileSync(settingsFile, JSON.stringify({ env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" } }));
+  const mine = { "claude-opus-5-5": { autoCompactWindow: 120000 }, "claude-sonnet-5-5": { autoCompactWindow: 100000 }, "claude-fable-5-2": { autoCompactWindow: 90000 } };
+  fs.writeFileSync(settingsFile, JSON.stringify({ modelSettings: mine }));
 
   const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
   assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(result.stdout, /AUTOCOMPACT/);
-  assert.deepEqual(readJson(settingsFile), { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" } });
+  assert.doesNotMatch(result.stdout, /auto-compact window/);
+  assert.deepEqual(readJson(settingsFile), { modelSettings: mine });
 
   await runScript(fixture, ["--revert"]);
-  assert.deepEqual(readJson(settingsFile), { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50" } });
+  assert.deepEqual(readJson(settingsFile), { modelSettings: mine });
 });
