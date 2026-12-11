@@ -540,7 +540,7 @@ test("extra aliases on a custom gateway appear in the relay mismatch warning", a
   }
 });
 
-test("sets a 165000 auto-compact window per model, keeps other settings, and --revert removes it", async () => {
+test("sets a 160000 auto-compact window per model, keeps other settings, and --revert removes it", async () => {
   const fixture = makeFixture();
   const settingsFile = path.join(fixture.home, ".claude", "settings.json");
   fs.mkdirSync(path.dirname(settingsFile));
@@ -552,14 +552,14 @@ test("sets a 165000 auto-compact window per model, keeps other settings, and --r
 
   const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /auto-compact window 165000/);
+  assert.match(result.stdout, /auto-compact window 160000/);
   assert.deepEqual(readJson(settingsFile), {
     model: "opus",
     env: { FOO: "1" },
     modelSettings: {
-      "claude-opus-5-5": { autoCompactWindow: 165000, effort: "high" },
-      "claude-sonnet-5-5": { autoCompactWindow: 165000 },
-      "claude-fable-5-2": { autoCompactWindow: 165000 },
+      "claude-opus-5-5": { autoCompactWindow: 160000, effort: "high" },
+      "claude-sonnet-5-5": { autoCompactWindow: 160000 },
+      "claude-fable-5-2": { autoCompactWindow: 160000 },
     },
   });
   assert.equal(fs.readdirSync(path.dirname(settingsFile)).filter((n) => n.startsWith("settings.json.bak-epsilon-")).length, 1);

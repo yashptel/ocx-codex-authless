@@ -523,7 +523,7 @@ function applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, plat
 // compacts near 400K, deep in the range Epsilon bills as Ultra. /autocompact saves a
 // fixed window per model in modelSettings; the installer writes the same value.
 // A number the user already chose for a model is left alone.
-const AUTOCOMPACT_WINDOW = 165000;
+const AUTOCOMPACT_WINDOW = 160000;
 // Written by an earlier installer version; removed on apply and revert.
 const LEGACY_PCT_KEY = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 const LEGACY_PCT_VALUE = "70";
