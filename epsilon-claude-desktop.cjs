@@ -365,9 +365,10 @@ function profileModelsFromRelay(entries) {
     }
     if (entry.supports1m) model.supports1m = true;
     if (!entry.supports200k) return [model];
-    // The 200k variant keeps no behavesAs: it would otherwise assume a 1M window.
     const variant = { name: `${entry.name}[200k]` };
     if (label) variant.labelOverride = `${label} [200k]`;
+    // Safe on a 200k window: applyAutocompact compacts at 160k for the shared base name.
+    if (isAlias) variant.behavesAs = ALIAS_BEHAVES_AS;
     if (family) variant.anthropicFamilyTier = family;
     return [model, variant];
   });
@@ -396,9 +397,8 @@ function buildModels(ids) {
 
       if (!isClaude) {
         model.labelOverride = id;
-        // The 200k variant keeps no behavesAs, because sessions would otherwise
-        // assume the 1M context window of the Claude model it behaves as.
-        if (!id.endsWith("]")) model.behavesAs = ALIAS_BEHAVES_AS;
+        // Safe on a 200k variant too: applyAutocompact compacts at 160k for the base name.
+        model.behavesAs = ALIAS_BEHAVES_AS;
       }
       if (name !== id) routes[name] = id;
 

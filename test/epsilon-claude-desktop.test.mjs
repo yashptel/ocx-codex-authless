@@ -315,7 +315,8 @@ test("discovery makes exactly one /v1/models request", async () => {
     const astra = profile.inferenceModels.find((m) => m.labelOverride === "gpt-6-astra");
     assert.match(astra.name, /^claude-opus-4-8-[0-9a-f]{6}$/);
     assert.equal(astra.behavesAs, "claude-opus-4-8");
-    assert.ok(profile.inferenceModels.some((m) => m.name === `${astra.name}[200k]`));
+    const astra200k = profile.inferenceModels.find((m) => m.name === `${astra.name}[200k]`);
+    assert.equal(astra200k.behavesAs, "claude-opus-4-8");
     assert.ok(profile.inferenceModels.some((m) => m.name === "claude-opus-5-5" && m.supports1m));
     assert.equal(profile.inferenceGatewayAuthScheme, "x-api-key");
 
@@ -372,7 +373,7 @@ test("--no-discover makes zero requests to the default gateway", async () => {
 
 const RELAY_MODELS = [
   { name: "claude-opus-5-5", upstream: "eps", label: "claude-opus-5-5", supports1m: true, supports200k: true },
-  { name: "claude-opus-4-8-abc123", upstream: "ocx", label: "gpt-6-astra", supports1m: false },
+  { name: "claude-opus-4-8-abc123", upstream: "ocx", label: "gpt-6-astra", supports1m: false, supports200k: true },
   { name: "ocx/claude-sonnet-5-5", upstream: "ocx", label: "claude-sonnet-5-5", supports1m: false },
   { name: "ocx/claude-opus-4-8-def456", upstream: "ocx", label: "gpt-6-luna" },
 ];
@@ -394,6 +395,7 @@ test("a custom gateway reads only /relay/models with the relay token", async () 
       { name: "claude-opus-5-5", anthropicFamilyTier: "opus", isFamilyDefault: true, supports1m: true },
       { name: "claude-opus-5-5[200k]", anthropicFamilyTier: "opus" },
       { name: "claude-opus-4-8-abc123", labelOverride: "gpt-6-astra (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
+      { name: "claude-opus-4-8-abc123[200k]", labelOverride: "gpt-6-astra (ocx) [200k]", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
       { name: "ocx/claude-sonnet-5-5", labelOverride: "claude-sonnet-5-5 (ocx)", anthropicFamilyTier: "sonnet" },
       { name: "ocx/claude-opus-4-8-def456", labelOverride: "gpt-6-luna (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
     ]);
