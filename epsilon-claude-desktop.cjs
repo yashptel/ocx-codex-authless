@@ -337,7 +337,10 @@ async function readRelayModels(baseUrl, token, authScheme) {
   if (!response.ok) return { error: `HTTP ${response.status} for /relay/models` };
   const body = await response.json().catch(() => null);
   if (!Array.isArray(body?.models)) return { error: "unexpected /relay/models response" };
-  const entries = body.models.filter((e) => typeof e?.name === "string" && typeof e?.label === "string");
+  const entries = body.models.filter(
+    (e) => typeof e?.name === "string" && e.name.trim() &&
+      (e.label === undefined || typeof e.label === "string"),
+  );
   if (entries.length === 0) return { error: "the relay listed no models" };
   return { entries };
 }
@@ -349,7 +352,8 @@ function profileModelsFromRelay(entries) {
     const isAlias = bare.startsWith(ALIAS_PREFIX);
     const prefixed = bare !== entry.name;
     const family = MODEL_FAMILIES.find((f) => bare.includes(f));
-    const label = isAlias || prefixed ? (entry.upstream === "ocx" ? `${entry.label} (ocx)` : entry.label) : null;
+    const displayName = entry.label || bare;
+    const label = entry.upstream === "ocx" ? `${displayName} (ocx)` : isAlias || prefixed ? displayName : null;
     const model = { name: entry.name };
     if (label) model.labelOverride = label;
     // Aliases behave as a Claude model so Desktop shows the effort control.

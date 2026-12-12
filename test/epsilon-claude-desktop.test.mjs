@@ -405,6 +405,27 @@ test("a custom gateway reads only /relay/models with the relay token", async () 
   }
 });
 
+test("keeps unlabeled Claude models and distinguishes OCX without changing routing names", async () => {
+  const relay = await startRelay({ models: [
+    { name: "claude-sonnet-5-5", upstream: "eps" },
+    { name: "claude-haiku-4-5", upstream: "ocx", supports200k: true },
+    { name: "claude-opus-5-5", upstream: "ocx", label: "claude-opus-5.5", supports1m: true },
+  ] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readJson(epsilonProfileFile(fixture)).inferenceModels, [
+      { name: "claude-sonnet-5-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
+      { name: "claude-haiku-4-5", labelOverride: "claude-haiku-4-5 (ocx)", anthropicFamilyTier: "haiku", isFamilyDefault: true },
+      { name: "claude-haiku-4-5[200k]", labelOverride: "claude-haiku-4-5 (ocx) [200k]", anthropicFamilyTier: "haiku" },
+      { name: "claude-opus-5-5", labelOverride: "claude-opus-5.5 (ocx)", anthropicFamilyTier: "opus", isFamilyDefault: true, supports1m: true },
+    ]);
+  } finally {
+    await relay.close();
+  }
+});
+
 test("an unreachable relay warns and falls back to the built-in list", async () => {
   const relay = await startRelay({ models: RELAY_MODELS, status: 500 });
   const fixture = makeFixture();
