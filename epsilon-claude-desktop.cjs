@@ -25,8 +25,12 @@ const STATIC_MODELS = [
   "claude-sonnet-5-5[200k]",
   "claude-fable-5-2[200k]",
 ];
+const TARGETS = ["desktop", "cli", "both"];
+const DEFAULT_TARGET = "desktop";
+// Claude Code CLI reads these from the env block of ~/.claude/settings.json.
+const CLI_ENV_KEYS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
-const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--models <list>] [--extra-models <list>] [--auth-scheme <scheme>] [--no-discover] [--revert]
+const USAGE = `Usage: epsilon-claude-desktop [--target <target>] [--base-url <url>] [--models <list>] [--extra-models <list>] [--auth-scheme <scheme>] [--no-discover] [--revert]
 
 Point Claude Desktop at the Epsilon gateway by adding an "epsilon" profile to its
 third-party inference configuration and applying it.
@@ -42,6 +46,9 @@ the relay answers itself with the models your token may use; no upstream key is
 needed. If it fails, the built-in list is used. A local relay from an earlier
 version is removed.
 
+  --target <target>      desktop, cli or both. Also EPSILON_TARGET. Default: ${DEFAULT_TARGET}
+                         cli writes the gateway URL and key to the env block of
+                         ~/.claude/settings.json, so the Claude Code CLI uses the gateway too.
   --base-url <url>       Gateway URL (http or https), e.g. your own relay. Also EPSILON_BASE_URL.
                          Without either, a terminal prompt offers the default or a custom URL.
                          Default: ${DEFAULT_BASE_URL}
@@ -81,8 +88,8 @@ function normalizeBaseUrl(value) {
 }
 
 function parseArgs(argv) {
-  const options = { baseUrl: null, models: null, extraModels: null, authScheme: null, discover: true, revert: false };
-  const valueFlags = ["--base-url", "--models", "--extra-models", "--auth-scheme"];
+  const options = { baseUrl: null, models: null, extraModels: null, authScheme: null, target: null, discover: true, revert: false };
+  const valueFlags = ["--base-url", "--models", "--extra-models", "--auth-scheme", "--target"];
 
   for (let index = 0; index < argv.length; index += 1) {
     const [flag, inlineValue] = argv[index].split(/=(.*)/s, 2);
@@ -110,6 +117,11 @@ function parseArgs(argv) {
       options.extraModels = parseModelList(value);
     } else if (flag === "--models") {
       options.models = parseModelList(value);
+    } else if (flag === "--target") {
+      if (!TARGETS.includes(value)) {
+        throw new Error(`--target must be one of ${TARGETS.join(", ")}\n\n${USAGE}`);
+      }
+      options.target = value;
     } else {
       if (!AUTH_SCHEMES.includes(value)) {
         throw new Error(`--auth-scheme must be one of ${AUTH_SCHEMES.join(", ")}\n\n${USAGE}`);
@@ -587,6 +599,57 @@ function revertAutocompact(home, platform) {
   if (changed) replaceFile(file, JSON.stringify(settings, null, 2), platform);
 }
 
+function resolveTarget(options, env) {
+  const target = options.target ?? environmentValue(env, "EPSILON_TARGET") ?? DEFAULT_TARGET;
+  if (!TARGETS.includes(target)) {
+    throw new Error(`Target must be one of ${TARGETS.join(", ")}: ${target}`);
+  }
+  return target;
+}
+
+// Marks the env block as written by this installer, so --revert removes only its own values.
+const CLI_MARKER_KEY = "EPSILON_CLI_GATEWAY";
+
+// x-api-key goes in ANTHROPIC_API_KEY, bearer in ANTHROPIC_AUTH_TOKEN.
+function applyCliEnv(home, platform, { baseUrl, key, authScheme }) {
+  const file = claudeCodeSettingsFile(home);
+  const settings = readJson(file) ?? {};
+  const env = { ...settings.env };
+  for (const name of CLI_ENV_KEYS) delete env[name];
+  env.ANTHROPIC_BASE_URL = baseUrl;
+  env[authScheme === "bearer" ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY"] = key;
+  env[CLI_MARKER_KEY] = baseUrl;
+
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  let backup = null;
+  if (fs.existsSync(file)) {
+    try {
+      backup = backUp(file, platform);
+    } catch (error) {
+      // A backup from this same run (auto-compact) already holds the original.
+      if (error?.code !== "EEXIST") throw error;
+    }
+  }
+  replaceFile(file, JSON.stringify({ ...settings, env }, null, 2), platform);
+  return { file, backup };
+}
+
+function revertCliEnv(home, platform) {
+  const file = claudeCodeSettingsFile(home);
+  const settings = readJson(file);
+  const marker = settings?.env?.[CLI_MARKER_KEY];
+  if (!marker) return false;
+
+  // Values the user changed afterwards are theirs and stay.
+  if (settings.env.ANTHROPIC_BASE_URL === marker) {
+    for (const name of CLI_ENV_KEYS) delete settings.env[name];
+  }
+  delete settings.env[CLI_MARKER_KEY];
+  if (Object.keys(settings.env).length === 0) delete settings.env;
+  replaceFile(file, JSON.stringify(settings, null, 2), platform);
+  return true;
+}
+
 function revertProfile({ configLibraryDir, platform }) {
   const metaFile = path.join(configLibraryDir, "_meta.json");
   const meta = readJson(metaFile);
@@ -608,6 +671,16 @@ function revertProfile({ configLibraryDir, platform }) {
   return { profileFile, restoredFrom };
 }
 
+// Writes the Desktop profile, the Claude Code CLI env block, or both.
+function applyTargets({ target, configLibraryDir, home, baseUrl, key, authScheme, models, platform }) {
+  const desktop = target === "cli"
+    ? { profileFile: null, backups: [] }
+    : applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, platform });
+  const autocompact = applyAutocompact(home, platform, models);
+  const cli = target === "desktop" ? null : applyCliEnv(home, platform, { baseUrl, key, authScheme });
+  return { ...desktop, autocompact, cli, target };
+}
+
 async function run(
   environment = process.env,
   argv = [],
@@ -615,12 +688,21 @@ async function run(
 ) {
   const options = parseArgs(argv);
   if (options.help) return { help: true };
+  const target = resolveTarget(options, environment);
 
   const configLibraryDir = resolveConfigLibraryDir({ env: environment, platform, home });
   const relayFiles = relayPaths(environment, home);
 
   if (options.revert) {
-    const reverted = revertProfile({ configLibraryDir, platform });
+    const cliReverted = revertCliEnv(home, platform);
+    let reverted = {};
+    try {
+      reverted = revertProfile({ configLibraryDir, platform });
+    } catch (error) {
+      // A CLI-only install has no Desktop profile to remove.
+      if (!cliReverted) throw error;
+    }
+    if (cliReverted) reverted.cliFile = claudeCodeSettingsFile(home);
     removeRelay(relayFiles, platform);
     revertAutocompact(home, platform);
     return { mode: "revert", configLibraryDir, ...reverted };
@@ -652,17 +734,17 @@ async function run(
       modelSource = modelList ? "--models" : "built-in list";
     }
     removeRelay(relayFiles, platform);
-    const applied = applyProfile({
+    const applied = applyTargets({
+      target,
       configLibraryDir,
+      home,
       baseUrl: options.baseUrl,
       key: relayToken,
       authScheme,
       models,
       platform,
     });
-    const autocompact = applyAutocompact(home, platform, models);
     return {
-      autocompact,
       mode: "apply",
       configLibraryDir,
       gatewayUrl: options.baseUrl,
@@ -704,18 +786,18 @@ async function run(
 
   // Aliasing now happens in the user's relay, so a local relay is no longer used.
   removeRelay(relayFiles, platform);
-  const applied = applyProfile({
+  const applied = applyTargets({
+    target,
     configLibraryDir,
+    home,
     baseUrl: options.baseUrl,
     key,
     authScheme: profileScheme,
     models,
     platform,
   });
-  const autocompact = applyAutocompact(home, platform, models);
 
   return {
-    autocompact,
     mode: "apply",
     configLibraryDir,
     gatewayUrl: options.baseUrl,
@@ -735,13 +817,20 @@ function printSummary(result) {
 
   const lines = [""];
 
+  const usesDesktop = result.mode === "revert" ? Boolean(result.profileFile) : result.target !== "cli";
+  const usesCli = result.mode === "revert" ? Boolean(result.cliFile) : result.target !== "desktop";
+  const apps = [usesDesktop && "Claude Desktop", usesCli && "Claude Code CLI"].filter(Boolean).join(" and ");
+
   if (result.mode === "revert") {
-    lines.push("Claude Desktop no longer uses the Epsilon gateway.", "");
-    lines.push(`Removed profile: ${result.profileFile}`);
+    lines.push(`${apps} no longer ${usesDesktop && usesCli ? "use" : "uses"} the Epsilon gateway.`, "");
+    if (result.profileFile) lines.push(`Removed profile: ${result.profileFile}`);
     if (result.restoredFrom) lines.push(`Restored from: ${result.restoredFrom}`);
+    if (result.cliFile) lines.push(`Removed gateway settings from: ${result.cliFile}`);
   } else {
-    lines.push("Claude Desktop now uses the Epsilon gateway.", "");
-    lines.push(`Profile: ${result.profileFile}`);
+    lines.push(`${apps} now ${usesDesktop && usesCli ? "use" : "uses"} the Epsilon gateway.`, "");
+    if (result.profileFile) lines.push(`Profile: ${result.profileFile}`);
+    if (result.cli) lines.push(`Claude Code CLI: gateway URL and key written to ${result.cli.file}`);
+    if (result.cli?.backup) lines.push(`Backup: ${result.cli.backup}`);
     lines.push(`Gateway: ${result.gatewayUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount} (from ${result.modelSource})`);
     for (const backup of result.backups) lines.push(`Backup: ${backup}`);
@@ -752,7 +841,11 @@ function printSummary(result) {
     if (result.warnings.length > 0) lines.push("", ...result.warnings.map((w) => `Warning: ${w}`));
   }
 
-  lines.push("", "Fully quit Claude Desktop and reopen it.", "");
+  const nextSteps = [
+    usesDesktop && "Fully quit Claude Desktop and reopen it.",
+    usesCli && "Start a new Claude Code CLI session.",
+  ].filter(Boolean);
+  lines.push("", ...nextSteps, "");
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 

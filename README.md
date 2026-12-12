@@ -194,15 +194,21 @@ Native Windows Claude Code has no local sandbox, so this change only affects Des
 
 After it runs, fully quit and reopen Claude Desktop and start a new Code session. Older sessions keep the old rules. A backup is written next to the profile; `--revert` restores the newest one. `ocx claude desktop apply` keeps keys it does not own, so the change survives re-applying. If a managed Claude Desktop policy exists (`/Library/Managed Preferences/<user>/com.anthropic.claudefordesktop.plist` on macOS, `/etc/claude-desktop/managed-settings.json` on Linux, or `HKLM/HKCU\SOFTWARE\Policies\Claude` on Windows), Desktop ignores the local profile and this script has no effect. Custom locations are supported with `OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR` or `CLAUDE_USER_DATA_DIR`.
 
-## Use the Epsilon gateway in Claude Desktop
+## Use the Epsilon gateway in Claude Desktop and the Claude Code CLI
 
 `epsilon-claude-desktop.cjs` adds an `epsilon` profile to Claude Desktop's third-party inference configuration and applies it, so Chat, Cowork, and Code sessions run through `https://dashboard.epsiloncode.eu/proxycv`. Other profiles in `configLibrary` stay in place.
 
-The API key comes from `EPSILON_API_KEY`, then `~/.epsilon-cli/credentials.json`, then a hidden prompt on the terminal. The script checks the key against `/v1/models` first, using `Authorization: Bearer` and then `x-api-key`, records the scheme the gateway accepts, and builds the profile's model list from the response. If the gateway rejects the key, nothing changes.
+With `--target cli` or `--target both` it also sets up the Claude Code CLI. It writes `ANTHROPIC_BASE_URL` and the key to the `env` block of `~/.claude/settings.json`: `ANTHROPIC_API_KEY` for `x-api-key`, `ANTHROPIC_AUTH_TOKEN` for bearer. Any of those three values already in the block are replaced, after a backup of the file. A marker, `EPSILON_CLI_GATEWAY`, lets `--revert` remove only the values the script wrote; if you changed `ANTHROPIC_BASE_URL` afterwards, your values stay. The CLI gets no model list, so pick models with `/model`. `--target cli` leaves the Desktop profile untouched.
 
-Claude Desktop removes every model name that does not reference a Claude model, and it sends the listed name to the gateway unchanged. For other models, such as `gpt-6-astra`, the script lists a Claude-style alias (`claude-opus-4-8-<hash>`) with the real ID as its label. It then starts a relay on `127.0.0.1` that translates each alias back to the real model ID, swaps in the real API key, and forwards the request to the gateway. The profile holds only a random local token for the relay. On macOS the relay runs as the launchd agent `com.epsilon.claude-desktop-relay`, which starts at login and restarts if it exits. If every model already has a Claude name, the script skips the relay and points the profile at the gateway directly.
+On the Epsilon gateway, the API key comes from `EPSILON_API_KEY`, then `~/.epsilon-cli/credentials.json`, then a hidden prompt on the terminal. The script makes one `GET /v1/models` request, using `x-api-key` and then `Authorization: Bearer` if the key is rejected that way, records the scheme the gateway accepts, and builds the model list from the response. It sends nothing else to the gateway. If the request fails, it uses a built-in list.
 
-The key is stored in `~/.epsilon-claude-desktop/relay.json` (mode 600) when the relay is used. Without a relay it is stored in the profile file.
+With a custom gateway (your own relay), the script needs only a relay token, from `RELAY_TOKEN` or a hidden prompt. It makes one `GET /relay/models` request and uses the models the relay lists, or the built-in list if that fails.
+
+Claude Desktop removes every model name that does not reference a Claude model, and it sends the listed name to the gateway unchanged. For other models, such as `gpt-6-astra`, the script lists a Claude-style alias (`claude-opus-4-8-<hash>`) with the real ID as its label. The script no longer runs a local relay, so an alias only works when the gateway is a relay of your own that translates it back to the real ID. A local relay left by an earlier version, including the macOS launchd agent `com.epsilon.claude-desktop-relay`, is removed.
+
+The key or relay token is stored in plain text in the profile file (mode 600) and, for the CLI target, in `~/.claude/settings.json`.
+
+The script also sets a 160000-token auto-compact window per listed model in `~/.claude/settings.json`, unless you already chose a number for that model.
 
 ### macOS and Linux
 
@@ -210,14 +216,15 @@ This repository is private, so fetch the script through `gh`:
 
 ```bash
 gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node
+gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node - --target both
 gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node - --revert
 ```
 
-On Linux the script writes the relay files but does not install a service. Start the relay with `node ~/.epsilon-claude-desktop/relay.cjs` before using Claude Desktop.
+The first command sets up Claude Desktop only, the second sets up Claude Desktop and the Claude Code CLI, and the third reverts both.
 
 ### Windows PowerShell
 
-Set `EPSILON_API_KEY` first, because the hidden prompt needs a Unix terminal. The relay is not installed as a service. Start it with `node %USERPROFILE%\.epsilon-claude-desktop\relay.cjs`.
+Set `EPSILON_API_KEY` (or `RELAY_TOKEN` for your own relay) first, because the hidden prompt needs a Unix terminal.
 
 ```powershell
 gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless/contents/epsilon-claude-desktop.cjs | node
@@ -227,12 +234,15 @@ gh api -H 'Accept: application/vnd.github.raw' repos/yashptel/ocx-codex-authless
 
 | Option | Effect |
 | --- | --- |
-| `--base-url <url>` | Use a different gateway, for example `https://dashboard.epsiloncode.pl/proxycv`. |
-| `--port <port>` | Relay port on `127.0.0.1`. Default `18741`. |
-| `--no-service` | Write the relay files without installing the macOS launchd agent. |
-| `--revert` | Remove the `epsilon` profile and the relay, and restore the previous profile. |
+| `--target <target>` | `desktop` (default), `cli` or `both`. Also `EPSILON_TARGET`. |
+| `--base-url <url>` | Use a different gateway, for example your own relay. Also `EPSILON_BASE_URL`. Without either, a terminal prompt offers the default or a custom URL. |
+| `--models <list>` | Comma-separated model names to list instead of discovering them. Also `EPSILON_MODELS`. |
+| `--extra-models <list>` | Comma-separated model IDs added to the discovered or built-in list. Also `EPSILON_EXTRA_MODELS`. A model not on your plan still shows but fails when used. |
+| `--auth-scheme <scheme>` | `x-api-key` (default) or `bearer`. Also `EPSILON_AUTH_SCHEME`. |
+| `--no-discover` | Make no request; use `--models` or the built-in list. |
+| `--revert` | Remove the `epsilon` profile, the CLI gateway settings, the auto-compact windows the script set and any old local relay, and restore the previous profile. |
 
-After it runs, fully quit Claude Desktop and reopen it. The script backs up `_meta.json` and any profile it replaces next to them as `*.bak-epsilon-<timestamp>`. `--revert` restores the newest `_meta.json` backup. A managed Claude Desktop policy takes precedence over the local profile, so this script has no effect while one exists. Custom locations are supported with `EPSILON_CLAUDE_DESKTOP_CONFIG_DIR`, `CLAUDE_USER_DATA_DIR`, and `EPSILON_CLAUDE_DESKTOP_HOME` for the relay files.
+After it runs, fully quit Claude Desktop and reopen it, and start a new Claude Code CLI session if you set up the CLI. The script backs up `_meta.json`, any profile it replaces and `~/.claude/settings.json` next to them as `*.bak-epsilon-<timestamp>`. `--revert` restores the newest `_meta.json` backup. A managed Claude Desktop policy takes precedence over the local profile, so this script has no effect while one exists. Custom locations are supported with `EPSILON_CLAUDE_DESKTOP_CONFIG_DIR`, `CLAUDE_USER_DATA_DIR`, and `EPSILON_CLAUDE_DESKTOP_HOME` for the relay files.
 
 ## Remote-pipe warning
 

@@ -67,6 +67,7 @@ function makeFixture() {
   };
   for (const name of ["EPSILON_BASE_URL", "EPSILON_MODELS", "EPSILON_AUTH_SCHEME", "EPSILON_DEFAULT_BASE_URL", "EPSILON_EXTRA_MODELS"]) delete environment[name];
   delete environment.EPSILON_UPSTREAM_URL;
+  delete environment.EPSILON_TARGET;
   environment.RELAY_TOKEN = API_KEY;
   return { home, configLibraryDir, relayDir, environment };
 }
@@ -550,4 +551,109 @@ test("a numeric auto-compact window the user chose is left alone", async () => {
 
   await runScript(fixture, ["--revert"]);
   assert.deepEqual(readJson(settingsFile), { modelSettings: mine });
+});
+
+function cliSettingsFile(fixture) {
+  return path.join(fixture.home, ".claude", "settings.json");
+}
+
+test("--target cli writes only the Claude Code env block, and --revert removes it", async () => {
+  const fixture = makeFixture();
+  const settingsFile = cliSettingsFile(fixture);
+  fs.mkdirSync(path.dirname(settingsFile));
+  fs.writeFileSync(settingsFile, JSON.stringify({ theme: "dark", env: { FOO: "1", ANTHROPIC_AUTH_TOKEN: "old" } }));
+
+  const result = await runScript(fixture, ["--target", "cli", "--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(networkLog(fixture), "");
+  assert.match(result.stdout, /Claude Code CLI now uses the Epsilon gateway/);
+  assert.match(result.stdout, /Start a new Claude Code CLI session/);
+  assert.doesNotMatch(result.stdout, /Claude Desktop/);
+  assert.doesNotMatch(result.stdout + result.stderr, new RegExp(API_KEY));
+  assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
+
+  const settings = readJson(settingsFile);
+  assert.equal(settings.theme, "dark");
+  assert.deepEqual(settings.env, {
+    FOO: "1",
+    ANTHROPIC_BASE_URL: EPSILON_URL,
+    ANTHROPIC_API_KEY: API_KEY,
+    EPSILON_CLI_GATEWAY: EPSILON_URL,
+  });
+  assert.equal(settings.modelSettings["claude-opus-5-5"].autoCompactWindow, 160000);
+  assert.ok(fs.readdirSync(path.dirname(settingsFile)).some((n) => n.startsWith("settings.json.bak-epsilon-")));
+
+  const reverted = await runScript(fixture, ["--revert"], { noNetwork: true });
+  assert.equal(reverted.status, 0, reverted.stderr);
+  assert.match(reverted.stdout, /Claude Code CLI no longer uses the Epsilon gateway/);
+  assert.deepEqual(readJson(settingsFile), { theme: "dark", env: { FOO: "1" } });
+
+  const again = await runScript(fixture, ["--revert"], { noNetwork: true });
+  assert.equal(again.status, 1);
+  assert.match(again.stderr, /No epsilon profile/);
+});
+
+test("--target both writes the Desktop profile and the CLI env; bearer uses ANTHROPIC_AUTH_TOKEN", async () => {
+  const fixture = makeFixture();
+  fixture.environment.EPSILON_TARGET = "both";
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover", "--auth-scheme", "bearer"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Claude Desktop and Claude Code CLI now use the Epsilon gateway/);
+  assert.equal(readJson(epsilonProfileFile(fixture)).inferenceGatewayBaseUrl, EPSILON_URL);
+  assert.deepEqual(readJson(cliSettingsFile(fixture)).env, {
+    ANTHROPIC_BASE_URL: EPSILON_URL,
+    ANTHROPIC_AUTH_TOKEN: API_KEY,
+    EPSILON_CLI_GATEWAY: EPSILON_URL,
+  });
+
+  const reverted = await runScript(fixture, ["--revert"], { noNetwork: true });
+  assert.equal(reverted.status, 0, reverted.stderr);
+  assert.match(reverted.stdout, /Claude Desktop and Claude Code CLI no longer use/);
+  assert.equal(readJson(cliSettingsFile(fixture)).env, undefined);
+});
+
+test("--target cli with a custom relay stores the relay token after one /relay/models request", async () => {
+  const relay = await startRelay({ models: RELAY_MODELS });
+  const fixture = makeFixture();
+  delete fixture.environment.EPSILON_API_KEY;
+  try {
+    const result = await runScript(fixture, ["--target=cli", "--base-url", relay.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(relay.requests.map((r) => `${r.method} ${r.url}`), ["GET /relay/relay/models"]);
+    const settings = readJson(cliSettingsFile(fixture));
+    assert.equal(settings.env.ANTHROPIC_BASE_URL, relay.baseUrl);
+    assert.equal(settings.env.ANTHROPIC_API_KEY, API_KEY);
+    assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
+  } finally {
+    await relay.close();
+  }
+});
+
+test("--revert keeps CLI gateway values the user changed afterwards", async () => {
+  const fixture = makeFixture();
+  await runScript(fixture, ["--target", "cli", "--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  const settingsFile = cliSettingsFile(fixture);
+  const settings = readJson(settingsFile);
+  settings.env.ANTHROPIC_BASE_URL = "https://example.invalid";
+  fs.writeFileSync(settingsFile, JSON.stringify(settings));
+
+  const reverted = await runScript(fixture, ["--revert"], { noNetwork: true });
+  assert.equal(reverted.status, 0, reverted.stderr);
+  assert.deepEqual(readJson(settingsFile).env, {
+    ANTHROPIC_BASE_URL: "https://example.invalid",
+    ANTHROPIC_API_KEY: API_KEY,
+  });
+});
+
+test("rejects an invalid --target and EPSILON_TARGET", async () => {
+  const viaFlag = await runScript(makeFixture(), ["--target", "web"], { noNetwork: true });
+  assert.equal(viaFlag.status, 1);
+  assert.match(viaFlag.stderr, /--target must be one of desktop, cli, both/);
+
+  const fixture = makeFixture();
+  fixture.environment.EPSILON_TARGET = "web";
+  const viaEnv = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(viaEnv.status, 1);
+  assert.match(viaEnv.stderr, /Target must be one of/);
+  assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
 });
