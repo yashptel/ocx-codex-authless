@@ -26,22 +26,21 @@ const STATIC_MODELS = [
   "claude-fable-5-2[200k]",
 ];
 
-const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--models <list>] [--extra-models <list>] [--auth-scheme <scheme>] [--upstream-url <url>] [--no-discover] [--revert]
+const USAGE = `Usage: epsilon-claude-desktop [--base-url <url>] [--models <list>] [--extra-models <list>] [--auth-scheme <scheme>] [--no-discover] [--revert]
 
 Point Claude Desktop at the Epsilon gateway by adding an "epsilon" profile to its
 third-party inference configuration and applying it.
 
-The script makes one GET /v1/models request to the Epsilon gateway to list the
+On the Epsilon gateway, the script makes one GET /v1/models request to list the
 models (nothing else is ever sent upstream), and falls back to a built-in list if
-that fails. Non-Claude models get a claude-opus-4-8-<hash> alias, and the script
-prints the MODEL_ALIASES value to set on your own relay.
+that fails. The API key comes from EPSILON_API_KEY, then
+~/.epsilon-cli/credentials.json, then a hidden prompt on the terminal.
 
-With a custom gateway (your own relay), the profile points at the relay, and the
-script reads its /relay/models (answered by the relay itself) to warn when its
-MODEL_ALIASES differ. A local relay from an earlier version is removed.
-
-The API key comes from EPSILON_API_KEY, then ~/.epsilon-cli/credentials.json,
-then a hidden prompt on the terminal.
+With a custom gateway (your own relay), you need only a relay token: RELAY_TOKEN,
+or a hidden prompt on the terminal. The only request is GET /relay/models, which
+the relay answers itself with the models your token may use; no upstream key is
+needed. If it fails, the built-in list is used. A local relay from an earlier
+version is removed.
 
   --base-url <url>       Gateway URL (http or https), e.g. your own relay. Also EPSILON_BASE_URL.
                          Without either, a terminal prompt offers the default or a custom URL.
@@ -52,8 +51,7 @@ then a hidden prompt on the terminal.
   --extra-models <list>  Comma-separated model IDs added to the discovered (or built-in) list,
                          e.g. models /v1/models omits. Also EPSILON_EXTRA_MODELS. Non-Claude IDs
                          get an alias. A model not on your plan still shows but fails when used.
-  --upstream-url <url>   Where /v1/models is read from. Also EPSILON_UPSTREAM_URL. Default: the Epsilon gateway.
-  --no-discover          Do not call /v1/models; use --models or the built-in list.
+  --no-discover          Make no request; use --models or the built-in list.
   --revert               Remove the epsilon profile and any local relay, and restore the previous profile.`;
 
 function timestamp() {
@@ -83,8 +81,8 @@ function normalizeBaseUrl(value) {
 }
 
 function parseArgs(argv) {
-  const options = { baseUrl: null, upstreamUrl: null, models: null, extraModels: null, authScheme: null, discover: true, revert: false };
-  const valueFlags = ["--base-url", "--upstream-url", "--models", "--extra-models", "--auth-scheme"];
+  const options = { baseUrl: null, models: null, extraModels: null, authScheme: null, discover: true, revert: false };
+  const valueFlags = ["--base-url", "--models", "--extra-models", "--auth-scheme"];
 
   for (let index = 0; index < argv.length; index += 1) {
     const [flag, inlineValue] = argv[index].split(/=(.*)/s, 2);
@@ -108,8 +106,6 @@ function parseArgs(argv) {
 
     if (flag === "--base-url") {
       options.baseUrl = normalizeBaseUrl(value);
-    } else if (flag === "--upstream-url") {
-      options.upstreamUrl = normalizeBaseUrl(value);
     } else if (flag === "--extra-models") {
       options.extraModels = parseModelList(value);
     } else if (flag === "--models") {
@@ -307,16 +303,6 @@ async function discoverModelIds(baseUrl, key, preferredScheme) {
   return { error: "the API key was rejected" };
 }
 
-// Alias -> real model, base names only: the relay keeps [200k]/[1m] suffixes.
-function modelAliases(routes) {
-  const aliases = {};
-  for (const [name, id] of Object.entries(routes)) {
-    if (!name.startsWith(ALIAS_PREFIX) || name.endsWith("]")) continue;
-    aliases[name] = id;
-  }
-  return aliases;
-}
-
 // Without a local relay, every listed name reaches the gateway unchanged, so only
 // Claude-style names that need no translation are accepted.
 function modelsFromIds(ids) {
@@ -330,13 +316,19 @@ function modelsFromIds(ids) {
   return models;
 }
 
-// The user's relay answers /relay/models itself and never forwards it upstream.
-// Returns the relay's alias -> model map, or an error string. Never throws.
-async function readRelayAliases(baseUrl, key, authScheme) {
+function findRelayToken(env, prompt = promptLine) {
+  const token = environmentValue(env, "RELAY_TOKEN") ?? (process.stdin.isTTY ? prompt("Relay token (rt_...): ", { hidden: true }) : null);
+  if (!token) throw new Error("No relay token found. Set RELAY_TOKEN, or run this from a terminal to be prompted.");
+  return token;
+}
+
+// The relay answers /relay/models itself, filtered by the token's scope.
+// Returns { entries } or { error }. Never throws.
+async function readRelayModels(baseUrl, token, authScheme) {
   let response;
   try {
     response = await fetch(`${baseUrl}/relay/models`, {
-      headers: authHeaders(authScheme, key),
+      headers: authHeaders(authScheme, token),
       signal: AbortSignal.timeout(20_000),
     });
   } catch {
@@ -345,19 +337,29 @@ async function readRelayAliases(baseUrl, key, authScheme) {
   if (!response.ok) return { error: `HTTP ${response.status} for /relay/models` };
   const body = await response.json().catch(() => null);
   if (!Array.isArray(body?.models)) return { error: "unexpected /relay/models response" };
-  const aliases = {};
-  for (const entry of body.models) {
-    if (typeof entry?.name === "string" && typeof entry?.label === "string") aliases[entry.name] = entry.label;
-  }
-  return { aliases };
+  const entries = body.models.filter((e) => typeof e?.name === "string" && typeof e?.label === "string");
+  if (entries.length === 0) return { error: "the relay listed no models" };
+  return { entries };
 }
 
-function aliasMismatches(expected, actual) {
-  return Object.entries(expected)
-    .filter(([alias, id]) => actual[alias] !== id)
-    .map(([alias, id]) =>
-      actual[alias] === undefined ? `${alias} is missing (should map to ${id})` : `${alias} maps to ${actual[alias]}, not ${id}`,
-    );
+function profileModelsFromRelay(entries) {
+  const familiesWithDefault = new Set();
+  return entries.map((entry) => {
+    const aliased = entry.name.startsWith(ALIAS_PREFIX) || entry.name.startsWith("ocx/");
+    const family = MODEL_FAMILIES.find((f) => entry.name.includes(f));
+    const model = { name: entry.name };
+    if (aliased) {
+      model.labelOverride = entry.upstream === "ocx" ? `${entry.label} (ocx)` : entry.label;
+    }
+    if (entry.name.startsWith(ALIAS_PREFIX)) model.behavesAs = ALIAS_BEHAVES_AS;
+    if (family) model.anthropicFamilyTier = family;
+    if (family && !aliased && !familiesWithDefault.has(family)) {
+      familiesWithDefault.add(family);
+      model.isFamilyDefault = true;
+    }
+    if (entry.supports1m) model.supports1m = true;
+    return model;
+  });
 }
 
 // Claude Desktop removes model names that do not reference a Claude model, and it
@@ -617,63 +619,77 @@ async function run(
   const extraIds = options.extraModels ?? parseModelList(environmentValue(environment, "EPSILON_EXTRA_MODELS")) ?? [];
   options.baseUrl = resolveBaseUrl(options, environment);
   const authScheme = resolveAuthScheme(options, environment);
-  const key = findApiKey(environment, home);
-
-  // The only upstream request is one GET /v1/models. With a custom gateway the
-  // profile points at the user's relay, which maps the aliases back.
   const epsilon = isEpsilonGateway(options.baseUrl, environment);
-  const upstreamUrl = epsilon
-    ? options.baseUrl
-    : options.upstreamUrl ??
-      (environmentValue(environment, "EPSILON_UPSTREAM_URL")
-        ? normalizeBaseUrl(environmentValue(environment, "EPSILON_UPSTREAM_URL"))
-        : DEFAULT_BASE_URL);
+
+  // A custom gateway is the user's relay: the only request is GET /relay/models.
+  if (!epsilon) {
+    const relayToken = findRelayToken(environment);
+    let models;
+    let modelSource;
+    const warnings = [];
+    if (options.discover && !modelList) {
+      const relay = await readRelayModels(options.baseUrl, relayToken, authScheme);
+      if (relay.entries) {
+        models = profileModelsFromRelay(relay.entries);
+        modelSource = `${options.baseUrl}/relay/models`;
+      } else {
+        warnings.push(`Could not read the relay's models (${relay.error}); using the built-in list.`);
+      }
+    }
+    if (!models) {
+      models = buildModels(mergeIds(modelList ?? STATIC_MODELS, extraIds)).models;
+      modelSource = modelList ? "--models" : "built-in list";
+    }
+    removeRelay(relayFiles, platform);
+    const applied = applyProfile({
+      configLibraryDir,
+      baseUrl: options.baseUrl,
+      key: relayToken,
+      authScheme,
+      models,
+      platform,
+    });
+    const autocompact = applyAutocompact(home, platform, models);
+    return {
+      autocompact,
+      mode: "apply",
+      configLibraryDir,
+      gatewayUrl: options.baseUrl,
+      authScheme,
+      modelCount: models.length,
+      modelSource,
+      warnings,
+      ...applied,
+    };
+  }
+
+  // The Epsilon gateway: one GET /v1/models with the user's API key.
+  const key = findApiKey(environment, home);
   let profileScheme = authScheme;
   let models;
   let modelSource;
-  let aliases = null;
   let discoveryError = null;
-  const warnings = [];
+  let fromDiscovery = false;
 
   if (options.discover && !modelList) {
-    const discovered = await discoverModelIds(upstreamUrl, key, authScheme);
+    const discovered = await discoverModelIds(options.baseUrl, key, authScheme);
     if (discovered.ids) {
-      const built = buildModels(mergeIds(discovered.ids, extraIds));
-      models = built.models;
-      aliases = modelAliases(built.routes);
-      // The Epsilon gateway takes whichever scheme it accepted; a relay keeps the user's.
-      if (epsilon) profileScheme = discovered.authScheme;
-      modelSource = `${upstreamUrl}/v1/models`;
+      models = buildModels(mergeIds(discovered.ids, extraIds)).models;
+      fromDiscovery = true;
+      profileScheme = discovered.authScheme;
+      modelSource = `${options.baseUrl}/v1/models`;
     } else {
       discoveryError = discovered.error;
     }
   }
   if (!models) {
     const baseIds = modelList ?? STATIC_MODELS;
-    if (extraIds.length > 0) {
-      const built = buildModels(mergeIds(baseIds, extraIds));
-      models = built.models;
-      aliases = modelAliases(built.routes);
-    } else {
-      models = modelsFromIds(baseIds);
-    }
+    models = extraIds.length > 0 || fromDiscovery ? buildModels(mergeIds(baseIds, extraIds)).models : modelsFromIds(baseIds);
     modelSource = modelList
       ? "--models"
       : discoveryError ? `built-in list (discovery failed: ${discoveryError})` : "built-in list";
   }
   if (extraIds.length > 0) modelSource += ` + ${extraIds.length} extra`;
-
-  if (!epsilon && aliases) {
-    const relay = await readRelayAliases(options.baseUrl, key, authScheme);
-    if (relay.error) {
-      warnings.push(`Could not check the relay's MODEL_ALIASES (${relay.error}).`);
-    } else {
-      const mismatches = aliasMismatches(aliases, relay.aliases);
-      if (mismatches.length > 0) {
-        warnings.push("The relay's MODEL_ALIASES is out of date; update it in Dokploy:", ...mismatches.map((m) => `  ${m}`));
-      }
-    }
-  }
 
   // Aliasing now happens in the user's relay, so a local relay is no longer used.
   removeRelay(relayFiles, platform);
@@ -695,8 +711,7 @@ async function run(
     authScheme: profileScheme,
     modelCount: models.length,
     modelSource,
-    aliases,
-    warnings,
+    warnings: [],
     ...applied,
   };
 }
@@ -723,10 +738,6 @@ function printSummary(result) {
       lines.push(`Claude Code: auto-compact window ${AUTOCOMPACT_WINDOW} for ${result.autocompact.updated.join(", ")} in ${result.autocompact.file}`);
     }
     if (result.autocompact.backup) lines.push(`Backup: ${result.autocompact.backup}`);
-    if (result.aliases && Object.keys(result.aliases).length > 0) {
-      lines.push("", "Set this on your Dokploy relay so it maps the aliases back:");
-      lines.push(`MODEL_ALIASES=${JSON.stringify(result.aliases)}`);
-    }
     if (result.warnings.length > 0) lines.push("", ...result.warnings.map((w) => `Warning: ${w}`));
   }
 
