@@ -611,9 +611,20 @@ function resolveTarget(options, env) {
 const CLI_MARKER_KEY = "EPSILON_CLI_GATEWAY";
 
 // x-api-key goes in ANTHROPIC_API_KEY, bearer in ANTHROPIC_AUTH_TOKEN.
-function applyCliEnv(home, platform, { baseUrl, key, authScheme }) {
+// Rows for the CLI's /model picker, added after its built-in lineup.
+function cliPickerOptions(models) {
+  return models.map((model) => {
+    const row = { model: model.name };
+    if (model.labelOverride) row.label = model.labelOverride;
+    if (model.behavesAs) row.behavesAs = model.behavesAs;
+    return row;
+  });
+}
+
+function applyCliEnv(home, platform, { baseUrl, key, authScheme, models }) {
   const file = claudeCodeSettingsFile(home);
   const settings = readJson(file) ?? {};
+  settings.modelPicker = { ...settings.modelPicker, options: cliPickerOptions(models) };
   const env = { ...settings.env };
   for (const name of CLI_ENV_KEYS) delete env[name];
   env.ANTHROPIC_BASE_URL = baseUrl;
@@ -646,6 +657,10 @@ function revertCliEnv(home, platform) {
   }
   delete settings.env[CLI_MARKER_KEY];
   if (Object.keys(settings.env).length === 0) delete settings.env;
+  if (settings.modelPicker) {
+    delete settings.modelPicker.options;
+    if (Object.keys(settings.modelPicker).length === 0) delete settings.modelPicker;
+  }
   replaceFile(file, JSON.stringify(settings, null, 2), platform);
   return true;
 }
@@ -677,7 +692,7 @@ function applyTargets({ target, configLibraryDir, home, baseUrl, key, authScheme
     ? { profileFile: null, backups: [] }
     : applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, platform });
   const autocompact = applyAutocompact(home, platform, models);
-  const cli = target === "desktop" ? null : applyCliEnv(home, platform, { baseUrl, key, authScheme });
+  const cli = target === "desktop" ? null : applyCliEnv(home, platform, { baseUrl, key, authScheme, models });
   return { ...desktop, autocompact, cli, target };
 }
 
@@ -829,7 +844,7 @@ function printSummary(result) {
   } else {
     lines.push(`${apps} now ${usesDesktop && usesCli ? "use" : "uses"} the Epsilon gateway.`, "");
     if (result.profileFile) lines.push(`Profile: ${result.profileFile}`);
-    if (result.cli) lines.push(`Claude Code CLI: gateway URL and key written to ${result.cli.file}`);
+    if (result.cli) lines.push(`Claude Code CLI: gateway URL, key and ${result.modelCount} /model rows written to ${result.cli.file}`);
     if (result.cli?.backup) lines.push(`Backup: ${result.cli.backup}`);
     lines.push(`Gateway: ${result.gatewayUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount} (from ${result.modelSource})`);

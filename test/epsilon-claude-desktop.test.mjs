@@ -623,7 +623,20 @@ test("--target cli with a custom relay stores the relay token after one /relay/m
     const settings = readJson(cliSettingsFile(fixture));
     assert.equal(settings.env.ANTHROPIC_BASE_URL, relay.baseUrl);
     assert.equal(settings.env.ANTHROPIC_API_KEY, API_KEY);
+    assert.deepEqual(settings.modelPicker, { options: [
+      { model: "claude-opus-5-5" },
+      { model: "claude-opus-5-5[200k]" },
+      { model: "claude-opus-4-8-abc123", label: "gpt-6-astra (ocx)", behavesAs: "claude-opus-4-8" },
+      { model: "claude-opus-4-8-abc123[200k]", label: "gpt-6-astra (ocx) [200k]", behavesAs: "claude-opus-4-8" },
+      { model: "ocx/claude-sonnet-5-5", label: "claude-sonnet-5-5 (ocx)" },
+      { model: "ocx/claude-opus-4-8-def456", label: "gpt-6-luna (ocx)", behavesAs: "claude-opus-4-8" },
+    ] });
+    assert.match(result.stdout, /6 \/model rows/);
     assert.deepEqual(fs.readdirSync(fixture.configLibraryDir).sort(), ["_meta.json", "abc.json"]);
+
+    const reverted = await runScript(fixture, ["--revert"], { noNetwork: true });
+    assert.equal(reverted.status, 0, reverted.stderr);
+    assert.equal(readJson(cliSettingsFile(fixture)).modelPicker, undefined);
   } finally {
     await relay.close();
   }
