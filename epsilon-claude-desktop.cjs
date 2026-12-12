@@ -344,21 +344,28 @@ async function readRelayModels(baseUrl, token, authScheme) {
 
 function profileModelsFromRelay(entries) {
   const familiesWithDefault = new Set();
-  return entries.map((entry) => {
-    const aliased = entry.name.startsWith(ALIAS_PREFIX) || entry.name.startsWith("ocx/");
-    const family = MODEL_FAMILIES.find((f) => entry.name.includes(f));
+  return entries.flatMap((entry) => {
+    const bare = entry.name.replace(/^ocx\//, "");
+    const isAlias = bare.startsWith(ALIAS_PREFIX);
+    const prefixed = bare !== entry.name;
+    const family = MODEL_FAMILIES.find((f) => bare.includes(f));
+    const label = isAlias || prefixed ? (entry.upstream === "ocx" ? `${entry.label} (ocx)` : entry.label) : null;
     const model = { name: entry.name };
-    if (aliased) {
-      model.labelOverride = entry.upstream === "ocx" ? `${entry.label} (ocx)` : entry.label;
-    }
-    if (entry.name.startsWith(ALIAS_PREFIX)) model.behavesAs = ALIAS_BEHAVES_AS;
+    if (label) model.labelOverride = label;
+    // Aliases behave as a Claude model so Desktop shows the effort control.
+    if (isAlias) model.behavesAs = ALIAS_BEHAVES_AS;
     if (family) model.anthropicFamilyTier = family;
-    if (family && !aliased && !familiesWithDefault.has(family)) {
+    if (family && !isAlias && !prefixed && !familiesWithDefault.has(family)) {
       familiesWithDefault.add(family);
       model.isFamilyDefault = true;
     }
     if (entry.supports1m) model.supports1m = true;
-    return model;
+    if (!entry.supports200k) return [model];
+    // The 200k variant keeps no behavesAs: it would otherwise assume a 1M window.
+    const variant = { name: `${entry.name}[200k]` };
+    if (label) variant.labelOverride = `${label} [200k]`;
+    if (family) variant.anthropicFamilyTier = family;
+    return [model, variant];
   });
 }
 

@@ -371,9 +371,10 @@ test("--no-discover makes zero requests to the default gateway", async () => {
 });
 
 const RELAY_MODELS = [
-  { name: "claude-opus-5-5", upstream: "eps", label: "claude-opus-5-5", supports1m: true },
+  { name: "claude-opus-5-5", upstream: "eps", label: "claude-opus-5-5", supports1m: true, supports200k: true },
   { name: "claude-opus-4-8-abc123", upstream: "ocx", label: "gpt-6-astra", supports1m: false },
   { name: "ocx/claude-sonnet-5-5", upstream: "ocx", label: "claude-sonnet-5-5", supports1m: false },
+  { name: "ocx/claude-opus-4-8-def456", upstream: "ocx", label: "gpt-6-luna" },
 ];
 
 test("a custom gateway reads only /relay/models with the relay token", async () => {
@@ -391,8 +392,10 @@ test("a custom gateway reads only /relay/models with the relay token", async () 
     assert.equal(profile.inferenceGatewayApiKey, API_KEY);
     assert.deepEqual(profile.inferenceModels, [
       { name: "claude-opus-5-5", anthropicFamilyTier: "opus", isFamilyDefault: true, supports1m: true },
+      { name: "claude-opus-5-5[200k]", anthropicFamilyTier: "opus" },
       { name: "claude-opus-4-8-abc123", labelOverride: "gpt-6-astra (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
       { name: "ocx/claude-sonnet-5-5", labelOverride: "claude-sonnet-5-5 (ocx)", anthropicFamilyTier: "sonnet" },
+      { name: "ocx/claude-opus-4-8-def456", labelOverride: "gpt-6-luna (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
     ]);
     assert.equal(fs.existsSync(fixture.relayDir), false);
     assert.doesNotMatch(result.stdout, /MODEL_TABLE|MODEL_ALIASES|Warning/);
