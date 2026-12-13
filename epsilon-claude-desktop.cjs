@@ -621,10 +621,21 @@ const CLI_MARKER_KEY = "EPSILON_CLI_GATEWAY";
 
 // x-api-key goes in ANTHROPIC_API_KEY, bearer in ANTHROPIC_AUTH_TOKEN.
 // Rows for the CLI's /model picker, added after its built-in lineup.
+// The CLI names a "claude-fable-5-2[200k]" row just "Fable 5.2", like the built-in
+// row for the same model, so the window variant gets a label that says which it is.
+function windowVariantLabel(name) {
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d+))?(\[[^\]]+\])$/.exec(name);
+  if (!match) return null;
+  const [, family, major, minor, variant] = match;
+  const version = minor === undefined ? major : `${major}.${minor}`;
+  return `${family[0].toUpperCase()}${family.slice(1)} ${version} ${variant}`;
+}
+
 function cliPickerOptions(models) {
   return models.map((model) => {
     const row = { model: model.name };
-    if (model.labelOverride) row.label = model.labelOverride;
+    const label = model.labelOverride ?? windowVariantLabel(model.name);
+    if (label) row.label = label;
     if (model.behavesAs) row.behavesAs = model.behavesAs;
     return row;
   });
