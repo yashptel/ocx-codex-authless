@@ -357,32 +357,8 @@ async function readRelayModels(baseUrl, token, authScheme) {
   return { entries };
 }
 
-// What a relay entry is called once the upstream's own prefixes are removed, so the
-// same model listed by two upstreams compares equal.
-function relayModelKey(entry) {
-  const bare = entry.name.replace(/^ocx\//, "");
-  return (entry.label || bare)
-    .replace(/^anthropic\//, "")
-    .replace(/(\d)\.(\d)/g, "$1-$2")
-    .toLowerCase();
-}
-
-// A model both upstreams offer gets one row: the ocx copy is dropped.
-function dropDuplicateRelayModels(entries) {
-  const seen = new Set(
-    entries.filter((entry) => entry.upstream !== "ocx").map(relayModelKey),
-  );
-  return entries.filter((entry) => {
-    if (entry.upstream !== "ocx") return true;
-    const key = relayModelKey(entry);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-function profileModelsFromRelay(allEntries) {
-  const entries = dropDuplicateRelayModels(allEntries);
+// A model both upstreams offer keeps both rows, so either route can be picked.
+function profileModelsFromRelay(entries) {
   // A family's default comes from the main upstream when it lists that family.
   const mainFamilies = new Set(
     entries
