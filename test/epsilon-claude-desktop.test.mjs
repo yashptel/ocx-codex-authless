@@ -429,6 +429,34 @@ test("keeps unlabeled Claude models and distinguishes OCX without changing routi
   }
 });
 
+test("a model both upstreams list gets one row, and the family default is not an ocx row", async () => {
+  const relay = await startRelay({ models: [
+    { name: "claude-fable-5-2", upstream: "eps", supports200k: true },
+    { name: "anthropic/claude-fable-5-2", upstream: "ocx" },
+    { name: "anthropic/claude-fable-5-1", upstream: "ocx" },
+    { name: "anthropic/claude-sonnet-4-6", upstream: "ocx" },
+    { name: "claude-sonnet-5-5", upstream: "eps" },
+    { name: "claude-opus-4-8-a34b29", upstream: "eps", label: "gpt-6.3-astra", supports200k: true },
+    { name: "ocx/claude-opus-4-8-a34b29", upstream: "ocx", label: "gpt-6.3-astra" },
+  ] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readJson(epsilonProfileFile(fixture)).inferenceModels, [
+      { name: "claude-fable-5-2" },
+      { name: "claude-fable-5-2[200k]" },
+      { name: "anthropic/claude-fable-5-1", labelOverride: "anthropic/claude-fable-5-1 (ocx)" },
+      { name: "anthropic/claude-sonnet-4-6", labelOverride: "anthropic/claude-sonnet-4-6 (ocx)", anthropicFamilyTier: "sonnet" },
+      { name: "claude-sonnet-5-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
+      { name: "claude-opus-4-8-a34b29", labelOverride: "gpt-6.3-astra", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
+      { name: "claude-opus-4-8-a34b29[200k]", labelOverride: "gpt-6.3-astra [200k]", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
+    ]);
+  } finally {
+    await relay.close();
+  }
+});
+
 test("an unreachable relay warns and falls back to the built-in list", async () => {
   const relay = await startRelay({ models: RELAY_MODELS, status: 500 });
   const fixture = makeFixture();
