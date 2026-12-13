@@ -688,6 +688,57 @@ test("--revert keeps CLI gateway values the user changed afterwards", async () =
   });
 });
 
+test("--target cli pre-approves the key in ~/.claude.json so the CLI does not ask, and --revert removes it", async () => {
+  const longKey = "ep_test_secret_with_a_long_tail_0123456789";
+  const suffix = longKey.slice(-20);
+  const cliArgs = ["--target", "cli", "--base-url", EPSILON_URL, "--no-discover"];
+
+  // Fresh home: the file is created with only the approval.
+  const fresh = makeFixture();
+  fresh.environment.EPSILON_API_KEY = longKey;
+  const stateFile = path.join(fresh.home, ".claude.json");
+  const first = await runScript(fresh, cliArgs, { noNetwork: true });
+  assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stdout + first.stderr, new RegExp(suffix));
+  assert.deepEqual(readJson(stateFile), { customApiKeyResponses: { approved: [suffix], rejected: [] } });
+
+  // Running again does not add it twice.
+  await runScript(fresh, cliArgs, { noNetwork: true });
+  assert.deepEqual(readJson(stateFile).customApiKeyResponses.approved, [suffix]);
+
+  // Existing file: other content stays, and an earlier "No" for this key is dropped.
+  const existing = makeFixture();
+  existing.environment.EPSILON_API_KEY = longKey;
+  const existingFile = path.join(existing.home, ".claude.json");
+  fs.writeFileSync(existingFile, JSON.stringify({
+    theme: "dark",
+    numStartups: 7,
+    customApiKeyResponses: { approved: ["someone-elses-key"], rejected: [suffix, "another-rejected"] },
+  }));
+  const second = await runScript(existing, cliArgs, { noNetwork: true });
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(readJson(existingFile), {
+    theme: "dark",
+    numStartups: 7,
+    customApiKeyResponses: { approved: ["someone-elses-key", suffix], rejected: ["another-rejected"] },
+  });
+
+  const reverted = await runScript(existing, ["--revert"], { noNetwork: true });
+  assert.equal(reverted.status, 0, reverted.stderr);
+  assert.deepEqual(readJson(existingFile), {
+    theme: "dark",
+    numStartups: 7,
+    customApiKeyResponses: { approved: ["someone-elses-key"], rejected: ["another-rejected"] },
+  });
+
+  // A bearer token is not asked about, so nothing is written for it.
+  const bearer = makeFixture();
+  bearer.environment.EPSILON_API_KEY = longKey;
+  const third = await runScript(bearer, [...cliArgs, "--auth-scheme", "bearer"], { noNetwork: true });
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(fs.existsSync(path.join(bearer.home, ".claude.json")), false);
+});
+
 test("rejects an invalid --target and EPSILON_TARGET", async () => {
   const viaFlag = await runScript(makeFixture(), ["--target", "web"], { noNetwork: true });
   assert.equal(viaFlag.status, 1);

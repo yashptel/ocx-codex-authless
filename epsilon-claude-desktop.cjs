@@ -641,7 +641,34 @@ function cliPickerOptions(models) {
   });
 }
 
+// On first start the CLI asks whether to use a key it finds in ANTHROPIC_API_KEY, with
+// "No" preselected, and "No" leads to the login screen. It remembers the answer by the
+// key's last 20 characters in ~/.claude.json; the installer records the approval itself.
+const APPROVED_KEY_SUFFIX_LENGTH = 20;
+
+function claudeCodeStateFile(home) {
+  return path.join(home, ".claude.json");
+}
+
+function setCliKeyApproval(home, platform, key, approved) {
+  const file = claudeCodeStateFile(home);
+  const state = readJson(file) ?? {};
+  const suffix = key.slice(-APPROVED_KEY_SUFFIX_LENGTH);
+  const responses = state.customApiKeyResponses ?? {};
+  const without = (list) => (Array.isArray(list) ? list : []).filter((entry) => entry !== suffix);
+  const next = {
+    ...responses,
+    approved: approved ? [...without(responses.approved), suffix] : without(responses.approved),
+    rejected: without(responses.rejected),
+  };
+  if (JSON.stringify(next) === JSON.stringify(responses)) return false;
+  replaceFile(file, JSON.stringify({ ...state, customApiKeyResponses: next }, null, 2), platform);
+  return true;
+}
+
 function applyCliEnv(home, platform, { baseUrl, key, authScheme, models }) {
+  // Only ANTHROPIC_API_KEY triggers the question; a bearer token does not.
+  if (authScheme !== "bearer") setCliKeyApproval(home, platform, key, true);
   const file = claudeCodeSettingsFile(home);
   const settings = readJson(file) ?? {};
   settings.modelPicker = { ...settings.modelPicker, options: cliPickerOptions(models) };
@@ -673,6 +700,10 @@ function revertCliEnv(home, platform) {
 
   // Values the user changed afterwards are theirs and stay.
   if (settings.env.ANTHROPIC_BASE_URL === marker) {
+    const storedKey = settings.env.ANTHROPIC_API_KEY;
+    if (typeof storedKey === "string" && fs.existsSync(claudeCodeStateFile(home))) {
+      setCliKeyApproval(home, platform, storedKey, false);
+    }
     for (const name of CLI_ENV_KEYS) delete settings.env[name];
   }
   delete settings.env[CLI_MARKER_KEY];
