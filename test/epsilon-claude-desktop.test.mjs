@@ -397,7 +397,7 @@ test("a custom gateway reads only /relay/models with the relay token", async () 
       { name: "claude-opus-5-5[200k]", anthropicFamilyTier: "opus" },
       { name: "claude-opus-4-8-abc123", labelOverride: "gpt-6-astra (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
       { name: "claude-opus-4-8-abc123[200k]", labelOverride: "gpt-6-astra (ocx) [200k]", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
-      { name: "ocx/claude-sonnet-5-5", labelOverride: "claude-sonnet-5-5 (ocx)", anthropicFamilyTier: "sonnet" },
+      { name: "ocx/claude-sonnet-5-5", labelOverride: "claude-sonnet-5-5 (ocx)", behavesAs: "claude-sonnet-5-5", anthropicFamilyTier: "sonnet" },
       { name: "ocx/claude-opus-4-8-def456", labelOverride: "gpt-6-luna (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
     ]);
     assert.equal(fs.existsSync(fixture.relayDir), false);
@@ -446,14 +446,37 @@ test("a model both upstreams list keeps both rows, and the family default is not
     assert.deepEqual(readJson(epsilonProfileFile(fixture)).inferenceModels, [
       { name: "claude-fable-5-2" },
       { name: "claude-fable-5-2[200k]" },
-      { name: "anthropic/claude-fable-5-2", labelOverride: "anthropic/claude-fable-5-2 (ocx)" },
-      { name: "anthropic/claude-fable-5-1", labelOverride: "anthropic/claude-fable-5-1 (ocx)" },
-      { name: "anthropic/claude-sonnet-4-6", labelOverride: "anthropic/claude-sonnet-4-6 (ocx)", anthropicFamilyTier: "sonnet" },
+      { name: "anthropic/claude-fable-5-2", labelOverride: "anthropic/claude-fable-5-2 (ocx)", behavesAs: "claude-fable-5-2" },
+      { name: "anthropic/claude-fable-5-1", labelOverride: "anthropic/claude-fable-5-1 (ocx)", behavesAs: "claude-fable-5-1" },
+      { name: "anthropic/claude-sonnet-4-6", labelOverride: "anthropic/claude-sonnet-4-6 (ocx)", behavesAs: "claude-sonnet-4-6", anthropicFamilyTier: "sonnet" },
       { name: "claude-sonnet-5-5", anthropicFamilyTier: "sonnet", isFamilyDefault: true },
       { name: "claude-opus-4-8-a34b29", labelOverride: "gpt-6.3-astra", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
       { name: "claude-opus-4-8-a34b29[200k]", labelOverride: "gpt-6.3-astra [200k]", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
       { name: "ocx/claude-opus-4-8-a34b29", labelOverride: "gpt-6.3-astra (ocx)", behavesAs: "claude-opus-4-8", anthropicFamilyTier: "opus" },
     ]);
+  } finally {
+    await relay.close();
+  }
+});
+
+test("OCX Anthropic routes keep their IDs and use native capabilities on both windows", async () => {
+  const name = "anthropic/claude-opus-5-5";
+  const relay = await startRelay({ models: [
+    { name, upstream: "ocx", supports1m: true, supports200k: true },
+    { name: "anthropic/claude-haiku-4-5-20251001", upstream: "ocx" },
+  ] });
+  const fixture = makeFixture();
+  try {
+    const result = await runScript(fixture, ["--base-url", relay.baseUrl]);
+    assert.equal(result.status, 0, result.stderr);
+    const rows = readJson(epsilonProfileFile(fixture)).inferenceModels;
+    assert.deepEqual(rows.map(({ name, behavesAs }) => [name, behavesAs]), [
+      [name, "claude-opus-5-5"],
+      [`${name}[200k]`, "claude-opus-5-5"],
+      ["anthropic/claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"],
+    ]);
+    assert.equal(rows[0].supports1m, true);
+    assert.equal(rows[1].supports1m, undefined);
   } finally {
     await relay.close();
   }
@@ -658,7 +681,7 @@ test("--target cli with a custom relay stores the relay token after one /relay/m
       { model: "claude-opus-5-5[200k]", label: "Opus 5.5 [200k]" },
       { model: "claude-opus-4-8-abc123", label: "gpt-6-astra (ocx)", behavesAs: "claude-opus-4-8" },
       { model: "claude-opus-4-8-abc123[200k]", label: "gpt-6-astra (ocx) [200k]", behavesAs: "claude-opus-4-8" },
-      { model: "ocx/claude-sonnet-5-5", label: "claude-sonnet-5-5 (ocx)" },
+      { model: "ocx/claude-sonnet-5-5", label: "claude-sonnet-5-5 (ocx)", behavesAs: "claude-sonnet-5-5" },
       { model: "ocx/claude-opus-4-8-def456", label: "gpt-6-luna (ocx)", behavesAs: "claude-opus-4-8" },
     ] });
     assert.match(result.stdout, /6 \/model rows/);

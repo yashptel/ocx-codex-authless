@@ -376,8 +376,12 @@ function profileModelsFromRelay(entries) {
     const label = entry.upstream === "ocx" ? `${displayName} (ocx)` : isAlias || prefixed ? displayName : null;
     const model = { name: entry.name };
     if (label) model.labelOverride = label;
-    // Aliases behave as a Claude model so Desktop shows the effort control.
+    // Keep the route in name, but let Desktop look up capabilities by native ID.
+    const nativeId = bare.replace(/^anthropic\//, "");
     if (isAlias) model.behavesAs = ALIAS_BEHAVES_AS;
+    else if (entry.upstream === "ocx" && nativeId !== entry.name && nativeId.startsWith("claude-")) {
+      model.behavesAs = nativeId.replace(/\[(?:200k|1m)\]$/, "");
+    }
     if (family) model.anthropicFamilyTier = family;
     const fromMain = entry.upstream !== "ocx" || !mainFamilies.has(family);
     if (family && !isAlias && !prefixed && fromMain && !familiesWithDefault.has(family)) {
@@ -389,7 +393,7 @@ function profileModelsFromRelay(entries) {
     const variant = { name: `${entry.name}[200k]` };
     if (label) variant.labelOverride = `${label} [200k]`;
     // Safe on a 200k window: applyAutocompact compacts at 160k for the shared base name.
-    if (isAlias) variant.behavesAs = ALIAS_BEHAVES_AS;
+    if (model.behavesAs) variant.behavesAs = model.behavesAs;
     if (family) variant.anthropicFamilyTier = family;
     return [model, variant];
   });
