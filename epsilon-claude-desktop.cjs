@@ -392,7 +392,7 @@ function profileModelsFromRelay(entries) {
     if (!entry.supports200k) return [model];
     const variant = { name: `${entry.name}[200k]` };
     if (label) variant.labelOverride = `${label} [200k]`;
-    // Safe on a 200k window: applyAutocompact compacts at 160k for the shared base name.
+    // A [200k] name tells Claude Code the window is 200k, so auto compaction stays inside it.
     if (model.behavesAs) variant.behavesAs = model.behavesAs;
     if (family) variant.anthropicFamilyTier = family;
     return [model, variant];
@@ -422,7 +422,6 @@ function buildModels(ids) {
 
       if (!isClaude) {
         model.labelOverride = id;
-        // Safe on a 200k variant too: applyAutocompact compacts at 160k for the base name.
         model.behavesAs = ALIAS_BEHAVES_AS;
       }
       if (name !== id) routes[name] = id;
@@ -557,12 +556,11 @@ function applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, plat
   return { profileFile, backups };
 }
 
-// Behind a gateway, Claude Code gives these models a 1M window and its "auto" setting
-// compacts near 400K, deep in the range Epsilon bills as Ultra. /autocompact saves a
-// fixed window per model in modelSettings; the installer writes the same value.
-// A number the user already chose for a model is left alone.
-const AUTOCOMPACT_WINDOW = 160000;
-// Written by an earlier installer version; removed on apply and revert.
+// Claude Code's own "auto" compaction is used. Earlier installer versions pinned a
+// 160000 window per model in modelSettings (and before that a percentage env var);
+// apply and revert both remove those values so compaction goes back to auto.
+// A window the user chose themselves (any other number) is left alone.
+const LEGACY_AUTOCOMPACT_WINDOW = 160000;
 const LEGACY_PCT_KEY = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 const LEGACY_PCT_VALUE = "70";
 
@@ -577,39 +575,40 @@ function dropLegacyPct(settings) {
   return true;
 }
 
-function applyAutocompact(home, platform, models) {
-  const file = claudeCodeSettingsFile(home);
-  const settings = readJson(file) ?? {};
-  const names = [...new Set(models.map((model) => model.name.replace(/\[[^\]]+\]$/, "")))];
-  const modelSettings = { ...settings.modelSettings };
-  const updated = names.filter((name) => typeof modelSettings[name]?.autoCompactWindow !== "number");
-  for (const name of updated) {
-    modelSettings[name] = { ...modelSettings[name], autoCompactWindow: AUTOCOMPACT_WINDOW };
+// Removes the installer's pinned windows; returns the model names it reset.
+function dropPinnedWindows(settings) {
+  const reset = [];
+  for (const [name, entry] of Object.entries(settings.modelSettings ?? {})) {
+    if (entry?.autoCompactWindow !== LEGACY_AUTOCOMPACT_WINDOW) continue;
+    const { autoCompactWindow, ...rest } = entry;
+    if (Object.keys(rest).length === 0) delete settings.modelSettings[name];
+    else settings.modelSettings[name] = rest;
+    reset.push(name);
   }
-  const droppedLegacy = dropLegacyPct(settings);
-  if (updated.length === 0 && !droppedLegacy) return { updated, file };
+  if (settings.modelSettings && Object.keys(settings.modelSettings).length === 0) delete settings.modelSettings;
+  return reset;
+}
 
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const backup = fs.existsSync(file) ? backUp(file, platform) : null;
-  settings.modelSettings = modelSettings;
+function applyAutocompact(home, platform) {
+  const file = claudeCodeSettingsFile(home);
+  const settings = readJson(file);
+  if (!settings) return { reset: [], file };
+  const droppedLegacy = dropLegacyPct(settings);
+  const reset = dropPinnedWindows(settings);
+  if (reset.length === 0 && !droppedLegacy) return { reset, file };
+
+  const backup = backUp(file, platform);
   replaceFile(file, JSON.stringify(settings, null, 2), platform);
-  return { updated, file, backup };
+  return { reset, file, backup };
 }
 
 function revertAutocompact(home, platform) {
   const file = claudeCodeSettingsFile(home);
   const settings = readJson(file);
   if (!settings) return;
-  let changed = dropLegacyPct(settings);
-  for (const [name, entry] of Object.entries(settings.modelSettings ?? {})) {
-    if (entry?.autoCompactWindow !== AUTOCOMPACT_WINDOW) continue;
-    const { autoCompactWindow, ...rest } = entry;
-    if (Object.keys(rest).length === 0) delete settings.modelSettings[name];
-    else settings.modelSettings[name] = rest;
-    changed = true;
-  }
-  if (settings.modelSettings && Object.keys(settings.modelSettings).length === 0) delete settings.modelSettings;
-  if (changed) replaceFile(file, JSON.stringify(settings, null, 2), platform);
+  const droppedLegacy = dropLegacyPct(settings);
+  const reset = dropPinnedWindows(settings);
+  if (droppedLegacy || reset.length > 0) replaceFile(file, JSON.stringify(settings, null, 2), platform);
 }
 
 function resolveTarget(options, env) {
@@ -746,7 +745,7 @@ function applyTargets({ target, configLibraryDir, home, baseUrl, key, authScheme
   const desktop = target === "cli"
     ? { profileFile: null, backups: [] }
     : applyProfile({ configLibraryDir, baseUrl, key, authScheme, models, platform });
-  const autocompact = applyAutocompact(home, platform, models);
+  const autocompact = applyAutocompact(home, platform);
   const cli = target === "desktop" ? null : applyCliEnv(home, platform, { baseUrl, key, authScheme, models });
   return { ...desktop, autocompact, cli, target };
 }
@@ -904,8 +903,8 @@ function printSummary(result) {
     lines.push(`Gateway: ${result.gatewayUrl} (${result.authScheme})`);
     lines.push(`Models: ${result.modelCount} (from ${result.modelSource})`);
     for (const backup of result.backups) lines.push(`Backup: ${backup}`);
-    if (result.autocompact.updated.length > 0) {
-      lines.push(`Claude Code: auto-compact window ${AUTOCOMPACT_WINDOW} for ${result.autocompact.updated.join(", ")} in ${result.autocompact.file}`);
+    if (result.autocompact.reset.length > 0) {
+      lines.push(`Claude Code: auto-compact set back to auto for ${result.autocompact.reset.length} models in ${result.autocompact.file}`);
     }
     if (result.autocompact.backup) lines.push(`Backup: ${result.autocompact.backup}`);
     if (result.warnings.length > 0) lines.push("", ...result.warnings.map((w) => `Warning: ${w}`));

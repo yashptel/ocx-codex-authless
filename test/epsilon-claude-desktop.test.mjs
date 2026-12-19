@@ -557,37 +557,42 @@ test("--extra-models works with --no-discover and EPSILON_EXTRA_MODELS", async (
   assert.ok(readJson(epsilonProfileFile(inline)).inferenceModels.some((m) => m.name === "claude-haiku-5-5"));
 });
 
-test("sets a 160000 auto-compact window per model, keeps other settings, and --revert removes it", async () => {
+test("install sets auto-compact back to auto: removes 160000 pins and the legacy env, keeps other settings", async () => {
   const fixture = makeFixture();
   const settingsFile = path.join(fixture.home, ".claude", "settings.json");
   fs.mkdirSync(path.dirname(settingsFile));
   fs.writeFileSync(settingsFile, JSON.stringify({
     model: "opus",
     env: { FOO: "1", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "70" },
-    modelSettings: { "claude-opus-5-5": { autoCompactWindow: "auto", effort: "high" } },
+    modelSettings: {
+      "claude-opus-5-5": { autoCompactWindow: 160000, effort: "high" },
+      "claude-sonnet-5-5": { autoCompactWindow: 160000 },
+      "anthropic/claude-fable-5": { autoCompactWindow: 160000 },
+    },
   }));
 
   const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /auto-compact window 160000/);
-  assert.deepEqual(readJson(settingsFile), {
-    model: "opus",
-    env: { FOO: "1" },
-    modelSettings: {
-      "claude-opus-5-5": { autoCompactWindow: 160000, effort: "high" },
-      "claude-sonnet-5-5": { autoCompactWindow: 160000 },
-      "claude-fable-5-2": { autoCompactWindow: 160000 },
-    },
-  });
-  assert.equal(fs.readdirSync(path.dirname(settingsFile)).filter((n) => n.startsWith("settings.json.bak-epsilon-")).length, 1);
-
-  const reverted = await runScript(fixture, ["--revert"]);
-  assert.equal(reverted.status, 0, reverted.stderr);
+  assert.match(result.stdout, /auto-compact set back to auto for 3 models/);
   assert.deepEqual(readJson(settingsFile), {
     model: "opus",
     env: { FOO: "1" },
     modelSettings: { "claude-opus-5-5": { effort: "high" } },
   });
+  assert.equal(fs.readdirSync(path.dirname(settingsFile)).filter((n) => n.startsWith("settings.json.bak-epsilon-")).length, 1);
+
+  // A second install has nothing to reset and writes no new pins.
+  const again = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(again.status, 0, again.stderr);
+  assert.doesNotMatch(again.stdout, /auto-compact/);
+  assert.deepEqual(readJson(settingsFile).modelSettings, { "claude-opus-5-5": { effort: "high" } });
+});
+
+test("install creates no Claude Code settings file just for auto-compact", async () => {
+  const fixture = makeFixture();
+  const result = await runScript(fixture, ["--base-url", EPSILON_URL, "--no-discover"], { noNetwork: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(path.join(fixture.home, ".claude", "settings.json")), false);
 });
 
 test("a numeric auto-compact window the user chose is left alone", async () => {
@@ -633,7 +638,7 @@ test("--target cli writes only the Claude Code env block, and --revert removes i
     ANTHROPIC_API_KEY: API_KEY,
     EPSILON_CLI_GATEWAY: EPSILON_URL,
   });
-  assert.equal(settings.modelSettings["claude-opus-5-5"].autoCompactWindow, 160000);
+  assert.equal(settings.modelSettings?.["claude-opus-5-5"]?.autoCompactWindow, undefined);
   assert.ok(fs.readdirSync(path.dirname(settingsFile)).some((n) => n.startsWith("settings.json.bak-epsilon-")));
 
   const reverted = await runScript(fixture, ["--revert"], { noNetwork: true });
